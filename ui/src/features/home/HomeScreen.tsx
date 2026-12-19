@@ -1,12 +1,54 @@
-import { motion } from "framer-motion";
-import { AudioLines } from "lucide-react";
+import { Activity } from "lucide-react";
 
-import { AnimatedWave } from "@/components/shared/AnimatedWave";
-import { Badge } from "@/components/ui/badge";
-import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 import type { SavedProfile, WavePreset } from "@/lib/types/ui";
+
+const EARLOOP_LOGO_URL = `${import.meta.env.BASE_URL}earloop-logo-clean-white.svg`;
+
+export function HomeProfileSelect({
+  value,
+  profiles,
+  onValueChange,
+  className = "",
+}: {
+  value: string;
+  profiles: SavedProfile[];
+  onValueChange: (value: string) => void;
+  className?: string;
+}) {
+  return (
+    <Select value={value} onValueChange={onValueChange}>
+      <SelectTrigger
+        aria-label="Выбрать активный профиль"
+        className={`h-11 rounded-full border-white/10 bg-[#090c14]/44 px-5 text-[13px] font-semibold text-white/86 shadow-[inset_0_1px_0_rgba(255,255,255,.035),0_14px_34px_rgba(0,0,0,.18)] backdrop-blur-xl transition hover:border-white/15 hover:bg-white/7 focus-visible:ring-cyan-200/35 ${className}`}
+      >
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent className="z-[10080] rounded-2xl border-white/10 bg-[#070910]/96 text-white shadow-[0_26px_70px_rgba(0,0,0,.52)] backdrop-blur-2xl">
+        {profiles.map((profile) => (
+          <SelectItem key={profile.id} value={profile.id} className="rounded-xl">
+            {profile.name}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+export function HomePowerButton({ isEnabled, onToggle }: { isEnabled: boolean; onToggle: () => void }) {
+  return (
+    <button
+      type="button"
+      aria-label={isEnabled ? "Выключить обработку" : "Включить обработку"}
+      aria-pressed={isEnabled}
+      onClick={onToggle}
+      className={`earloop-power-button ${isEnabled ? "is-enabled" : "is-disabled"}`}
+    >
+      <img src={EARLOOP_LOGO_URL} alt="" aria-hidden="true" className="h-14 w-14 object-contain" />
+    </button>
+  );
+}
 
 type HomeScreenProps = {
   isEnabled: boolean;
@@ -25,8 +67,6 @@ type HomeScreenProps = {
 
 export function HomeScreen({
   isEnabled,
-  isPlaying,
-  homeWavePreset,
   saveNotice,
   activeProfileName,
   selectedProfile,
@@ -37,58 +77,50 @@ export function HomeScreen({
   onSelectProfile,
   onToggleHome,
 }: HomeScreenProps) {
-  const statusTone = processingStatus === "applied"
-    ? "bg-emerald-400/12 text-emerald-200"
-    : processingStatus === "bypass"
-      ? "bg-white/8 text-white/70"
-      : processingStatus === "failed"
-        ? "bg-red-500/14 text-red-200"
-        : "bg-amber-400/12 text-amber-200";
+  const selectedName = activeProfileName
+    ?? savedProfiles.find((profile) => profile.id === selectedProfile)?.name
+    ?? "EarLoop";
+  const routeReady = isEnabled && processingStatus !== "failed";
 
   return (
-    <div className="h-full min-h-0">
-      <Card className="relative h-full min-h-0 overflow-hidden rounded-[28px] border border-white/10 bg-black/70 shadow-none">
-        <AnimatedWave enabled={isEnabled} isPlaying={isPlaying} preset={homeWavePreset} />
-        <CardContent className="relative z-10 flex h-full min-h-0 flex-col items-center justify-center gap-6 px-5 py-6 md:px-8 md:py-8">
-          {saveNotice && <div className="w-full max-w-[min(100%,72rem)] rounded-2xl border border-cyan-300/20 bg-cyan-400/10 px-4 py-3 text-center text-sm text-cyan-200 backdrop-blur-md">{saveNotice}</div>}
+    <section className="relative grid h-full min-h-0 w-full select-none grid-rows-[1fr_auto] overflow-hidden px-[clamp(18px,3vw,44px)] py-[clamp(18px,3vw,40px)]">
+      {saveNotice && (
+        <div className="absolute left-1/2 top-4 z-20 w-[min(560px,calc(100%-32px))] -translate-x-1/2 rounded-full border border-cyan-200/16 bg-[#070a12]/62 px-4 py-2 text-center text-xs text-cyan-100 shadow-[0_16px_48px_rgba(0,0,0,.28)] backdrop-blur-2xl">
+          {saveNotice}
+        </div>
+      )}
 
-          <div className="flex max-w-full flex-wrap items-center justify-center gap-3 rounded-full border border-white/10 bg-white/6 px-3 py-2 backdrop-blur-md">
-            {processingStatus && <Badge className={`rounded-full border-0 ${statusTone}`}>{processingStatus}</Badge>}
-            <Select value={selectedProfile} onValueChange={onSelectProfile}>
-              <SelectTrigger className="h-10 w-[min(22rem,calc(100vw-9rem))] min-w-[200px] rounded-full border-0 bg-transparent px-4 text-center text-white shadow-none ring-0 focus:ring-0">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                {savedProfiles.map((profile) => (
-                  <SelectItem key={profile.id} value={profile.id}>
-                    {profile.name}
-                  </SelectItem>
-                ))}
-              </SelectContent>
-            </Select>
+      <div className="flex min-h-0 flex-col items-center justify-center pb-6 text-center sm:pb-10">
+        <div className="mb-2 text-[10px] font-semibold uppercase tracking-[.22em] text-white/40">Активный профиль</div>
+        <h1 className="m-0 max-w-[min(820px,88vw)] text-[clamp(42px,7vw,92px)] font-[610] leading-[.94] tracking-[-.065em] text-white/96 [text-shadow:0_0_18px_rgba(255,255,255,.11),0_0_44px_rgba(118,222,255,.08),0_0_54px_rgba(184,116,255,.10),0_20px_60px_rgba(0,0,0,.48)]">
+          {selectedName}
+        </h1>
+
+        <HomeProfileSelect value={selectedProfile} profiles={savedProfiles} onValueChange={onSelectProfile} className="mt-5 w-[min(290px,calc(100vw-120px))]" />
+
+        <div className="mt-8 flex flex-col items-center">
+          <HomePowerButton isEnabled={isEnabled} onToggle={onToggleHome} />
+          <div className={`mt-5 text-xs font-semibold tracking-[.015em] transition-colors ${isEnabled ? "text-white/86" : "text-white/54"}`}>
+            {isEnabled ? "Обработка включена" : "Обработка выключена"}
           </div>
-
-          <button type="button" onClick={onToggleHome} className="group flex flex-col items-center gap-5 text-center">
-            <div className={`flex h-28 w-28 items-center justify-center rounded-full border backdrop-blur-md ${isEnabled ? "border-white/20 bg-white/10 text-white shadow-[0_0_0_10px_rgba(255,255,255,0.03),0_0_48px_rgba(103,232,249,0.08)]" : "border-white/10 bg-white/5 text-white/45"}`}>
-              <AudioLines className="h-12 w-12" />
-            </div>
-
-            {showIntroHint && (
-              <motion.p initial={false} animate={{ opacity: isEnabled ? 0.72 : 0.42, y: isEnabled ? 0 : 2 }} transition={{ duration: 0.35, ease: "easeInOut" }} className="max-w-2xl text-sm text-white md:text-base" style={{ filter: "none" }}>
-                Клик по логотипу включает и выключает обработку.
-              </motion.p>
-            )}
-          </button>
-
-          {processingError && (
-            <div className="max-w-2xl text-center">
-              <p className="text-sm text-red-200/90">{processingError}</p>
+          {showIntroHint && (
+            <div className="mt-1.5 text-[10px] text-white/30">
+              Нажмите, чтобы {isEnabled ? "выключить" : "включить"}
             </div>
           )}
+        </div>
 
-          <div className="absolute bottom-6 right-6 rounded-full bg-white/10 px-3 py-1 text-sm font-semibold text-white/70 backdrop-blur-md">{__APP_VERSION__}</div>
-        </CardContent>
-      </Card>
-    </div>
+        {processingError && <p className="mt-5 max-w-xl text-sm text-red-200/85">{processingError}</p>}
+      </div>
+
+      <footer className="grid min-h-10 grid-cols-[1fr_auto] items-end gap-4">
+        <div className="inline-flex min-h-9 w-fit items-center gap-2 rounded-full border border-white/9 bg-[#070910]/34 px-3.5 text-[10px] text-white/50 backdrop-blur-xl">
+          <span className={`h-1.5 w-1.5 rounded-full ${routeReady ? "bg-emerald-300 shadow-[0_0_12px_rgba(102,227,189,.65)]" : "bg-white/30"}`} />
+          <Activity className="h-3.5 w-3.5" aria-hidden="true" />
+          {routeReady ? "Аудиомаршрут активен" : processingStatus ?? "Ожидание"}
+        </div>
+        <div className="pb-2 text-[10px] text-white/25">{__APP_VERSION__}</div>
+      </footer>
+    </section>
   );
 }

@@ -11,8 +11,10 @@ export type OnboardingTargetId =
   | "sidebar-new-profile"
   | "session-base-profile"
   | "session-base-profile-dropdown"
+  | "session-setup-button"
   | "session-start-button"
   | "compare-cards"
+  | "compare-history"
   | "compare-toolbar"
   | "feedback-panel"
   | "finish-button"
@@ -21,6 +23,7 @@ export type OnboardingTargetId =
 export type OnboardingEvent =
   | "navigation.new-profile.clicked"
   | "session.base-profile.interacted"
+  | "session.setup.opened"
   | "session.start.clicked"
   | "session.compare.card.clicked"
   | "session.generate-next.clicked"

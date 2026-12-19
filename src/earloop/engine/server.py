@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from typing import TextIO
 
 from earloop.utils.logging_utils import setup_logger
+from earloop.utils.parent_watchdog import install_parent_watchdog
 
 from .audio_runtime import AudioRuntimeController
 from .domain_client import DomainWorkerClient
@@ -28,6 +29,10 @@ class EngineProtocolServer:
         AudioRuntimeController(),
     ))
     logger = setup_logger("earloop.engine-server")
+
+    def shutdown(self) -> None:
+        self.router.audio_runtime.shutdown()
+        self.router.domain_client.stop()
 
     def handle_message(self, raw: str | bytes | dict) -> EngineResponse:
         request_id = "unknown"
@@ -59,13 +64,16 @@ class EngineProtocolServer:
     def serve_stdio(self, stdin: TextIO | None = None, stdout: TextIO | None = None) -> None:
         in_stream = stdin or sys.stdin
         out_stream = stdout or sys.stdout
-        for line in in_stream:
-            message = line.strip()
-            if not message:
-                continue
-            response = self.handle_json(message)
-            out_stream.write(response + "\n")
-            out_stream.flush()
+        try:
+            for line in in_stream:
+                message = line.strip()
+                if not message:
+                    continue
+                response = self.handle_json(message)
+                out_stream.write(response + "\n")
+                out_stream.flush()
+        finally:
+            self.shutdown()
 
 
 def run_stdio_server() -> None:
@@ -73,7 +81,9 @@ def run_stdio_server() -> None:
         "engine stdio server starting with runtime paths: %s",
         describe_runtime_paths(),
     )
-    EngineProtocolServer().serve_stdio()
+    server = EngineProtocolServer()
+    install_parent_watchdog(server.shutdown)
+    server.serve_stdio()
 
 
 _DEBUGGER_ATTACHED = False
@@ -102,6 +112,7 @@ def _try_attach_debugger() -> None:
         _DEBUGGER_ATTACHED = True
         print(f"[engine] debugger attached to {host}:{port}", file=sys.stderr, flush=True)
     except Exception as exc:
+        _DEBUGGER_ATTACHED = False
         print(f"[engine] failed to attach debugger: {exc}", file=sys.stderr, flush=True)
 
 

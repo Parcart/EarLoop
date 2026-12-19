@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 import sys
+import hashlib
+import json
+import time
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from importlib.util import find_spec
@@ -51,6 +54,16 @@ class AudioRuntimeController:
         self._diagnostic_preview_mode = os.getenv("EARLOOP_AUDIO_DIAGNOSTIC_MODE", "0") == "1"
         self._engine: AudioEngine | None = None
         self._pending_eq_profile: Any | None = None
+        self._pending_processor_signature: str | None = None
+        self._pending_coefficients_hash: str | None = None
+        self._last_processor_signature: str | None = None
+        self._processor_build_count = 0
+        self._processor_apply_count = 0
+        self._processor_skip_count = 0
+        self._fitted_eq_cache: dict[str, Any] = {}
+        self._last_logged_processor_swap_key: tuple[int, int] | None = None
+        self._last_logged_first_processed_key: tuple[int, int] | None = None
+        self._last_audio_performance_log_at = 0.0
         self._processing_enabled = True
         self._status = AudioStatusSnapshot(
             status="idle",
@@ -90,6 +103,166 @@ class AudioRuntimeController:
     def _serialize_params(self, params: PerceptualParams | None) -> dict[str, float] | None:
         return params.to_dict() if params is not None else None
 
+    @staticmethod
+    def _stable_hash(payload: Any) -> str:
+        encoded = json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return hashlib.sha256(encoded).hexdigest()
+
+    def _runtime_processor_signature(
+        self,
+        *,
+        mode: str,
+        config: EngineConfig,
+        profile_id: str | None,
+        params: PerceptualParams | None,
+        pipeline_config: Any | None = None,
+        curve_hash: str | None = None,
+    ) -> str:
+        return self._stable_hash({
+            "mode": mode,
+            "profileId": profile_id,
+            "params": self._serialize_params(params),
+            "pipelineConfig": pipeline_config.to_dict() if pipeline_config is not None else None,
+            "curveHash": curve_hash,
+            "sampleRate": config.audio.sample_rate,
+            "channels": config.audio.channels,
+        })
+
+    def _coefficients_hash(self, eq_profile: Any | None) -> str | None:
+        if eq_profile is None:
+            return None
+        return self._stable_hash({
+            "freqsHz": [float(value) for value in eq_profile.freqs_hz],
+            "gainsDb": [float(value) for value in eq_profile.gains_db],
+            "preampDb": float(eq_profile.preamp_db),
+        })
+
+    def _processor_coefficients_hash(self, processor: Any) -> str | None:
+        cascade = getattr(processor, "_cascade", None)
+        sos = getattr(cascade, "sos", None)
+        if sos is None:
+            return None
+        return self._stable_hash({
+            "sos": [[float(value) for value in row] for row in sos],
+            "preampLinearGain": float(getattr(processor, "_gain", 1.0)),
+        })
+
+    def _fitted_eq_cache_key(self, *, samplerate: int, frequencies: Any, eq_db: Any) -> str:
+        return self._stable_hash({
+            "dsp": "fitted-eq-v2",
+            "sampleRate": int(samplerate),
+            "frequencies": [float(value) for value in frequencies],
+            "eqDb": [float(value) for value in eq_db],
+        })
+
+    def _fit_eq_curve(self, *, samplerate: int, frequencies: Any, eq_db: Any) -> tuple[str, Any]:
+        from earloop.audio.fitted_eq import build_fitted_eq_sos
+
+        cache_key = self._fitted_eq_cache_key(
+            samplerate=samplerate,
+            frequencies=frequencies,
+            eq_db=eq_db,
+        )
+        cached = self._fitted_eq_cache.get(cache_key)
+        if cached is not None:
+            return cache_key, cached
+        fitted = build_fitted_eq_sos(
+            int(samplerate),
+            frequencies,
+            eq_db,
+        )
+        self._fitted_eq_cache[cache_key] = fitted
+        while len(self._fitted_eq_cache) > 8:
+            self._fitted_eq_cache.pop(next(iter(self._fitted_eq_cache)))
+        return cache_key, fitted
+
+    def fit_profile_curve(
+        self,
+        *,
+        frequencies: list[float],
+        eq_db: list[float],
+        config: EngineConfig,
+    ) -> dict[str, Any]:
+        from earloop.audio.fitted_eq import auto_preamp_from_actual_peak
+
+        cache_key, fitted = self._fit_eq_curve(
+            samplerate=int(config.audio.sample_rate),
+            frequencies=frequencies,
+            eq_db=eq_db,
+        )
+        return {
+            "fitKey": cache_key,
+            "actualPeakDb": float(fitted.actual_peak_db),
+            "autoPreampDb": float(auto_preamp_from_actual_peak(fitted.actual_peak_db)),
+            "qScale": float(fitted.q_scale),
+            "denseRmsErrorDb": float(fitted.dense_rms_error_db),
+            "denseMaxErrorDb": float(fitted.dense_max_error_db),
+            "fitDurationMs": float(fitted.fit_duration_ms),
+            "nfev": int(fitted.nfev),
+            "optimizerSuccess": bool(fitted.optimizer_success),
+            "usedLegacyFallback": bool(fitted.used_legacy_fallback),
+            "failureReason": fitted.failure_reason,
+        }
+
+    def _tag_processor(
+        self,
+        processor: Any,
+        *,
+        signature: str,
+        coefficients_hash: str | None,
+        reason: str,
+    ) -> Any:
+        processor._earloop_processor_signature = signature
+        actual_coefficients_hash = self._processor_coefficients_hash(processor) or coefficients_hash
+        processor._earloop_coefficients_hash = actual_coefficients_hash
+        processor._earloop_apply_reason = reason
+        processor._earloop_target = reason.split(":", 1)[1] if reason.startswith("session_preview:") else None
+        self._processor_build_count += 1
+        return processor
+
+    def _processor_signature_is_current(self, signature: str) -> bool:
+        if self._engine is None:
+            return signature == self._last_processor_signature
+        snapshot = self._engine.get_debug_snapshot()
+        return signature in {
+            snapshot.get("processorSignature"),
+            snapshot.get("pendingProcessorSignature"),
+        }
+
+    def _wait_for_first_processed_revision(self, signature: str) -> dict[str, Any]:
+        if self._engine is None:
+            return {}
+        initial = self._engine.get_debug_snapshot()
+        block_duration_seconds = float(initial.get("blockDurationMs") or 0.0) / 1000.0
+        timeout_seconds = min(0.1, max(0.02, block_duration_seconds * 2.5))
+        deadline = time.monotonic() + timeout_seconds
+        snapshot = initial
+        while time.monotonic() < deadline:
+            snapshot = self._engine_debug_snapshot()
+            first_processed = snapshot.get("lastFirstProcessed") or {}
+            if first_processed.get("signature") == signature:
+                return snapshot
+            time.sleep(0.002)
+        return snapshot
+
+    def _processor_diagnostics(
+        self,
+        *,
+        signature: str,
+        coefficients_hash: str | None,
+        reason: str,
+        idempotent_skip: bool = False,
+    ) -> dict[str, Any]:
+        return {
+            "processorSignature": signature,
+            "coefficientsHash": coefficients_hash,
+            "applyReason": reason,
+            "idempotentSkip": idempotent_skip,
+            "processorBuildCount": self._processor_build_count,
+            "processorApplyCount": self._processor_apply_count,
+            "processorSkipCount": self._processor_skip_count,
+        }
+
     def _engine_debug_snapshot(self) -> dict[str, Any]:
         if self._engine is None:
             return {
@@ -100,6 +273,64 @@ class AudioRuntimeController:
         snapshot = self._engine.get_debug_snapshot()
         snapshot["enginePresent"] = True
         snapshot["engineRunning"] = bool(snapshot.get("running"))
+        last_swap = snapshot.get("lastProcessorSwap")
+        if isinstance(last_swap, dict):
+            swap_key = (id(self._engine), int(last_swap.get("revision", 0)))
+            if swap_key != self._last_logged_processor_swap_key:
+                self._last_logged_processor_swap_key = swap_key
+                self._logger.info(
+                    "processor committed in audio loop: target=%s reason=%s revision=%s old_id=%s new_id=%s signature=%s queued_at_ns=%s committed_at_ns=%s swap_latency_ms=%s",
+                    last_swap.get("target"),
+                    last_swap.get("reason"),
+                    last_swap.get("revision"),
+                    last_swap.get("oldProcessorIdentity"),
+                    last_swap.get("newProcessorIdentity"),
+                    last_swap.get("signature"),
+                    last_swap.get("queuedAtNs"),
+                    last_swap.get("committedAtNs"),
+                    last_swap.get("swapLatencyMs"),
+                )
+        first_processed = snapshot.get("lastFirstProcessed")
+        if isinstance(first_processed, dict):
+            first_key = (id(self._engine), int(first_processed.get("revision", 0)))
+            if first_key != self._last_logged_first_processed_key:
+                self._last_logged_first_processed_key = first_key
+                self._logger.info(
+                    "first block processed: target=%s reason=%s revision=%s processor_id=%s signature=%s block_index=%s time_from_commit_ms=%s processing_duration_ms=%s input_rms=%s output_rms=%s",
+                    first_processed.get("target"),
+                    first_processed.get("reason"),
+                    first_processed.get("revision"),
+                    first_processed.get("processorIdentity"),
+                    first_processed.get("signature"),
+                    first_processed.get("blockIndex"),
+                    first_processed.get("timeFromCommitMs"),
+                    first_processed.get("processingDurationMs"),
+                    first_processed.get("inputRms"),
+                    first_processed.get("outputRms"),
+                )
+        block_duration_ms = float(snapshot.get("blockDurationMs") or 0.0)
+        backlog_ms = float(snapshot.get("captureBacklogMs") or 0.0) + float(snapshot.get("playbackBacklogMs") or 0.0)
+        processing_duration_ms = float(snapshot.get("processingDurationMs") or 0.0)
+        now = time.monotonic()
+        if (
+            block_duration_ms > 0.0
+            and (backlog_ms > block_duration_ms * 2.0 or processing_duration_ms > block_duration_ms)
+            and now - self._last_audio_performance_log_at >= 5.0
+        ):
+            self._last_audio_performance_log_at = now
+            self._logger.warning(
+                "audio pipeline timing: sample_rate=%s block_size_frames=%s block_duration_ms=%.3f capture_duration_ms=%.3f processing_duration_ms=%.3f loop_iteration_duration_ms=%.3f capture_backlog_ms=%.3f playback_backlog_ms=%.3f estimated_backlog_frames=%s estimated_backlog_ms=%.3f",
+                snapshot.get("samplerate"),
+                snapshot.get("blocksize"),
+                block_duration_ms,
+                float(snapshot.get("captureDurationMs") or 0.0),
+                processing_duration_ms,
+                float(snapshot.get("loopIterationDurationMs") or 0.0),
+                float(snapshot.get("captureBacklogMs") or 0.0),
+                float(snapshot.get("playbackBacklogMs") or 0.0),
+                int(snapshot.get("captureBacklogFrames") or 0) + int(snapshot.get("playbackBacklogFrames") or 0),
+                backlog_ms,
+            )
         active_profile = getattr(self._engine.processor, "active_profile", None)
         snapshot["activeEqProfileName"] = getattr(active_profile, "name", None)
         snapshot["activeEqProfileId"] = getattr(active_profile, "profile_id", None)
@@ -216,16 +447,28 @@ class AudioRuntimeController:
         return params
 
     def get_status(self) -> AudioStatusSnapshot:
+        diagnostics = dict(self._status.diagnostics)
+        diagnostics["engine"] = self._engine_debug_snapshot()
         return AudioStatusSnapshot(
             status=self._status.status,
             active_config=_clone_audio_config(self._status.active_config),
             desired_config=_clone_audio_config(self._status.desired_config),
             last_error=self._status.last_error,
             last_applied_at=self._status.last_applied_at,
-            diagnostics=dict(self._status.diagnostics),
+            diagnostics=diagnostics,
         )
 
     def get_runtime_profile_status(self) -> RuntimeProfileStatusSnapshot:
+        diagnostics = dict(self._runtime_profile_status.diagnostics)
+        engine_snapshot = self._engine_debug_snapshot()
+        diagnostics["engine"] = engine_snapshot
+        apply_status = self._runtime_profile_status.apply_status
+        applied_to_audio = self._runtime_profile_status.applied_to_audio
+        desired_signature = diagnostics.get("processorSignature")
+        if desired_signature and engine_snapshot.get("processorSignature") == desired_signature:
+            applied_to_audio = True
+            first_processed = engine_snapshot.get("lastFirstProcessed") or {}
+            apply_status = "processing" if first_processed.get("signature") == desired_signature else "committed"
         return RuntimeProfileStatusSnapshot(
             active_profile_id=self._runtime_profile_status.active_profile_id,
             active_profile_name=self._runtime_profile_status.active_profile_name,
@@ -233,13 +476,23 @@ class AudioRuntimeController:
             eq_curve_ready=self._runtime_profile_status.eq_curve_ready,
             eq_band_count=self._runtime_profile_status.eq_band_count,
             preamp_db=self._runtime_profile_status.preamp_db,
-            applied_to_audio=self._runtime_profile_status.applied_to_audio,
-            apply_status=self._runtime_profile_status.apply_status,
+            applied_to_audio=applied_to_audio,
+            apply_status=apply_status,
             last_error=self._runtime_profile_status.last_error,
-            diagnostics=dict(self._runtime_profile_status.diagnostics),
+            diagnostics=diagnostics,
         )
 
     def get_session_preview_status(self) -> SessionPreviewStatusSnapshot:
+        diagnostics = dict(self._session_preview_status.diagnostics)
+        engine_snapshot = self._engine_debug_snapshot()
+        diagnostics["engine"] = engine_snapshot
+        apply_status = self._session_preview_status.apply_status
+        applied_to_audio = self._session_preview_status.applied_to_audio
+        desired_signature = diagnostics.get("processorSignature")
+        if desired_signature and engine_snapshot.get("processorSignature") == desired_signature:
+            applied_to_audio = True
+            first_processed = engine_snapshot.get("lastFirstProcessed") or {}
+            apply_status = "processing" if first_processed.get("signature") == desired_signature else "committed"
         return SessionPreviewStatusSnapshot(
             session_id=self._session_preview_status.session_id,
             target=self._session_preview_status.target,
@@ -248,10 +501,10 @@ class AudioRuntimeController:
             eq_curve_ready=self._session_preview_status.eq_curve_ready,
             eq_band_count=self._session_preview_status.eq_band_count,
             preamp_db=self._session_preview_status.preamp_db,
-            applied_to_audio=self._session_preview_status.applied_to_audio,
-            apply_status=self._session_preview_status.apply_status,
+            applied_to_audio=applied_to_audio,
+            apply_status=apply_status,
             last_error=self._session_preview_status.last_error,
-            diagnostics=dict(self._session_preview_status.diagnostics),
+            diagnostics=diagnostics,
         )
 
     def list_audio_devices(self) -> AudioDevicesSnapshot:
@@ -272,12 +525,21 @@ class AudioRuntimeController:
         outputs: list[AudioDeviceInfo] = []
         input_indexes_by_id: dict[str, int] = {}
         output_indexes_by_id: dict[str, int] = {}
+        endpoint_ids = self._load_windows_endpoint_ids_by_name()
+        identity_occurrences: dict[tuple[str, str, str], int] = {}
         for index, device in enumerate(devices):
             hostapi_name = self._resolve_hostapi_name(device=device, hostapis=hostapis)
-            device_id = str(index)
-            label = str(device.get("name", device_id))
+            label = str(device.get("name", index))
             default_sample_rate = self._normalize_sample_rate(device.get("default_samplerate"))
             if int(device.get("max_input_channels", 0)) > 0:
+                device_id, endpoint_id = self._catalog_device_identity(
+                    index=index,
+                    label=label,
+                    kind="input",
+                    hostapi=hostapi_name,
+                    endpoint_ids=endpoint_ids,
+                    occurrences=identity_occurrences,
+                )
                 inputs.append(AudioDeviceInfo(
                     device_id=device_id,
                     label=label,
@@ -287,9 +549,18 @@ class AudioRuntimeController:
                     max_input_channels=int(device.get("max_input_channels", 0)),
                     max_output_channels=int(device.get("max_output_channels", 0)),
                     default_sample_rate=default_sample_rate,
+                    endpoint_id=endpoint_id,
                 ))
                 input_indexes_by_id[device_id] = index
             if int(device.get("max_output_channels", 0)) > 0:
+                device_id, endpoint_id = self._catalog_device_identity(
+                    index=index,
+                    label=label,
+                    kind="output",
+                    hostapi=hostapi_name,
+                    endpoint_ids=endpoint_ids,
+                    occurrences=identity_occurrences,
+                )
                 outputs.append(AudioDeviceInfo(
                     device_id=device_id,
                     label=label,
@@ -299,6 +570,7 @@ class AudioRuntimeController:
                     max_input_channels=int(device.get("max_input_channels", 0)),
                     max_output_channels=int(device.get("max_output_channels", 0)),
                     default_sample_rate=default_sample_rate,
+                    endpoint_id=endpoint_id,
                 ))
                 output_indexes_by_id[device_id] = index
         self._annotate_native_loopback_support(
@@ -315,20 +587,103 @@ class AudioRuntimeController:
             input_indexes_by_id=input_indexes_by_id,
             output_indexes_by_id=output_indexes_by_id,
         )
+        self._append_live_loopback_devices(outputs=outputs)
         self._logger.info("audio devices enumerated: %s inputs, %s outputs", len(inputs), len(outputs))
         return AudioDevicesSnapshot(inputs=inputs, outputs=outputs, status="ok", error=None)
+
+    @staticmethod
+    def _read_default_render_multimedia_endpoint(soundcard_runtime: Any) -> tuple[str, str]:
+        """Read the live Core Audio default render endpoint for the multimedia role."""
+        if sys.platform != "win32":
+            speaker = soundcard_runtime.default_speaker()
+            if speaker is None:
+                raise LookupError("Default render endpoint is unavailable")
+            return str(speaker.id), str(speaker.name)
+
+        # SoundCard already owns the Core Audio COM bindings shipped with the
+        # audio worker. Its public default_speaker() requests eConsole, while
+        # onboarding specifically needs the eMultimedia default role.
+        from soundcard import mediafoundation as soundcard_windows
+
+        endpoint_pointer = soundcard_windows._ffi.new("IMMDevice **")
+        with soundcard_windows._DeviceEnumerator() as enumerator:
+            result = enumerator._ptr[0][0].lpVtbl.GetDefaultAudioEndpoint(
+                enumerator._ptr[0],
+                0,  # eRender
+                0,  # eConsole
+                endpoint_pointer,
+            )
+            soundcard_windows._com.check_error(result)
+            try:
+                endpoint_id = str(enumerator._device_id(endpoint_pointer))
+            finally:
+                if endpoint_pointer[0] != soundcard_windows._ffi.NULL:
+                    soundcard_windows._com.release(endpoint_pointer)
+
+        speaker = soundcard_windows._Speaker(soundcard_windows._Device(endpoint_id))
+        return endpoint_id, str(speaker.name)
+
+
+    def get_default_render_endpoint(self) -> dict[str, Any]:
+        """Read the current default render endpoint without cached catalog state."""
+        soundcard_runtime, soundcard_error = self._load_soundcard_runtime()
+        if soundcard_runtime is not None:
+            try:
+                endpoint_id, label = self._read_default_render_multimedia_endpoint(soundcard_runtime)
+                return {
+                    "endpointId": endpoint_id,
+                    "deviceId": endpoint_id,
+                    "label": label,
+                    "available": True,
+                    "source": "windows_core_audio_multimedia" if sys.platform == "win32" else "system_default_render",
+                    "error": None,
+                }
+            except Exception as exc:
+                soundcard_error = str(exc)
+        return {
+            "endpointId": None,
+            "deviceId": None,
+            "label": None,
+            "available": False,
+            "source": "unavailable",
+            "error": soundcard_error or "Windows default render multimedia endpoint is unavailable",
+        }
 
     def apply_engine_config(self, config: EngineConfig) -> AudioStatusSnapshot:
         desired = _clone_audio_config(config.audio)
         timestamp = datetime.now(timezone.utc).isoformat()
         self._logger.info(
-            "apply_engine_config requested: capture_type=%s capture=%s output=%s sr=%s ch=%s",
-            desired.capture_source_type,
+            "apply audio route requested: capture=%s output=%s mode=%s sr=%s ch=%s",
             desired.capture_device_id,
             desired.output_device_id,
+            desired.capture_source_type,
             desired.sample_rate,
             desired.channels,
         )
+        if (
+            str(desired.capture_device_id).strip()
+            and str(desired.output_device_id).strip()
+            and str(desired.capture_device_id).strip() == str(desired.output_device_id).strip()
+        ):
+            message = "Capture and output devices must be different"
+            self._logger.warning("audio route rejected before startup: %s", message)
+            diagnostics = self._build_common_diagnostics(config=config)
+            diagnostics["validationError"] = message
+            self._status = AudioStatusSnapshot(
+                status="failed",
+                active_config=_clone_audio_config(self._status.active_config),
+                desired_config=desired,
+                last_error=message,
+                last_applied_at=timestamp,
+                diagnostics=diagnostics,
+            )
+            self._write_audio_diagnostic(
+                "apply_engine_config",
+                stage="validation_failed",
+                desiredConfig=desired.to_dict(),
+                diagnostics=diagnostics,
+            )
+            return self.get_status()
         audio_engine_cls, passthrough_processor_cls, import_error = self._load_audio_runtime()
         loopback_engine_cls, loopback_import_error = self._load_windows_loopback_runtime()
 
@@ -378,6 +733,25 @@ class AudioRuntimeController:
                 devices=devices,
                 hostapis=hostapis,
             )
+        except ValueError as exc:
+            self._logger.warning("audio route validation failed during device resolution: %s", exc)
+            diagnostics = self._build_common_diagnostics(config=config)
+            diagnostics["validationError"] = str(exc)
+            self._status = AudioStatusSnapshot(
+                status="failed",
+                active_config=_clone_audio_config(self._status.active_config),
+                desired_config=desired,
+                last_error=str(exc),
+                last_applied_at=timestamp,
+                diagnostics=diagnostics,
+            )
+            self._write_audio_diagnostic(
+                "apply_engine_config",
+                stage="validation_failed",
+                desiredConfig=desired.to_dict(),
+                diagnostics=diagnostics,
+            )
+            return self.get_status()
         except LookupError as exc:
             self._logger.warning("audio device resolution failed: %s", exc)
             diagnostics = self._build_common_diagnostics(config=config)
@@ -539,7 +913,9 @@ class AudioRuntimeController:
                 next_engine.start()
                 self._engine = next_engine
                 self._logger.info(
-                    "audio engine started successfully at %s Hz using strategy=%s",
+                    "audio route applied: capture=%s output=%s sample_rate=%s strategy=%s",
+                    candidate_config.capture_device_id,
+                    candidate_config.output_device_id,
                     candidate_config.sample_rate,
                     resolved_route.capture_strategy,
                 )
@@ -593,7 +969,52 @@ class AudioRuntimeController:
         )
         return self.get_status()
 
-    def apply_active_profile(self, profile: SavedProfile | None, config: EngineConfig) -> RuntimeProfileStatusSnapshot:
+    def apply_active_profile(
+        self,
+        profile: SavedProfile | None,
+        config: EngineConfig,
+        *,
+        reason: str = "runtime_profile_sync",
+    ) -> RuntimeProfileStatusSnapshot:
+        processor_mode = "eq" if self._processing_enabled and profile is not None else "passthrough"
+        profile_curve_hash = self._stable_hash({
+            "frequencies": profile.frequencies,
+            "eqDb": profile.eq_db,
+            "preampDb": profile.preamp_db,
+        }) if profile is not None and profile.frequencies and profile.eq_db else None
+        signature = self._runtime_processor_signature(
+            mode=processor_mode,
+            config=config,
+            profile_id=profile.profile_id if profile is not None else None,
+            params=profile.params if profile is not None else None,
+            pipeline_config=profile.pipeline_config if profile is not None else None,
+            curve_hash=profile_curve_hash,
+        )
+        params_hash = self._stable_hash(profile.params.to_dict()) if profile is not None else None
+        if self._processor_signature_is_current(signature):
+            self._processor_skip_count += 1
+            engine_present = self._engine is not None
+            self._runtime_profile_status.applied_to_audio = engine_present
+            if engine_present and self._processing_enabled and profile is not None:
+                self._runtime_profile_status.apply_status = "applied"
+            self._runtime_profile_status.diagnostics = {
+                **self._runtime_profile_status.diagnostics,
+                **self._processor_diagnostics(
+                    signature=signature,
+                    coefficients_hash=self._pending_coefficients_hash,
+                    reason=reason,
+                    idempotent_skip=True,
+                ),
+                "profileParametersHash": params_hash,
+            }
+            self._logger.info(
+                "runtime processor apply skipped (unchanged): reason=%s profile_id=%s signature=%s",
+                reason,
+                profile.profile_id if profile is not None else None,
+                signature,
+            )
+            return self.get_runtime_profile_status()
+
         self._session_preview_status = SessionPreviewStatusSnapshot(
             session_id=None,
             target=None,
@@ -609,6 +1030,9 @@ class AudioRuntimeController:
         )
         if profile is None:
             self._pending_eq_profile = None
+            self._pending_processor_signature = signature
+            self._pending_coefficients_hash = None
+            self._last_processor_signature = signature
             self._logger.info("runtime profile cleared; processor mode passthrough")
             self._runtime_profile_status = RuntimeProfileStatusSnapshot(
                 active_profile_id=None,
@@ -620,10 +1044,25 @@ class AudioRuntimeController:
                 applied_to_audio=self._engine is not None,
                 apply_status="bypass" if not self._processing_enabled else "not_applied",
                 last_error=None,
-                diagnostics=self._build_common_diagnostics(config=config),
+                diagnostics={
+                    **self._build_common_diagnostics(config=config),
+                    **self._processor_diagnostics(
+                        signature=signature,
+                        coefficients_hash=None,
+                        reason=reason,
+                    ),
+                    "profileParametersHash": None,
+                },
             )
             if self._engine is not None:
-                self._engine.set_processor(self._create_passthrough_processor())
+                processor = self._tag_processor(
+                    self._create_passthrough_processor(),
+                    signature=signature,
+                    coefficients_hash=None,
+                    reason=reason,
+                )
+                if self._engine.set_processor(processor, reason=reason, signature=signature):
+                    self._processor_apply_count += 1
             self._write_audio_diagnostic(
                 "apply_active_profile",
                 stage="cleared",
@@ -635,6 +1074,9 @@ class AudioRuntimeController:
         try:
             eq_profile, eq_curve = self._build_eq_profile(profile)
             self._pending_eq_profile = eq_profile
+            coefficients_hash = self._coefficients_hash(eq_profile)
+            self._pending_processor_signature = signature
+            self._pending_coefficients_hash = coefficients_hash
             self._logger.info(
                 "runtime EQ prepared for active profile %s (%s), processing_enabled=%s",
                 profile.profile_id,
@@ -645,15 +1087,46 @@ class AudioRuntimeController:
             apply_status = "bypass" if not self._processing_enabled else "ready"
             last_error = None
             if self._engine is not None:
-                processor = self._create_passthrough_processor() if not self._processing_enabled else self._create_equalizer_processor(
-                    samplerate=int(config.audio.sample_rate),
-                    channels=int(config.audio.channels),
-                    eq_profile=eq_profile,
+                processor = self._tag_processor(
+                    self._create_passthrough_processor() if not self._processing_enabled else self._create_equalizer_processor(
+                        samplerate=int(config.audio.sample_rate),
+                        channels=int(config.audio.channels),
+                        eq_profile=eq_profile,
+                    ),
+                    signature=signature,
+                    coefficients_hash=coefficients_hash,
+                    reason=reason,
                 )
-                self._engine.set_processor(processor)
-                self._logger.info("runtime processor applied to running audio engine, mode=%s", "passthrough" if not self._processing_enabled else "eq")
-                applied_to_audio = True
-                apply_status = "bypass" if not self._processing_enabled else "applied"
+                processor._earloop_target = profile.profile_id
+                coefficients_hash = getattr(processor, "_earloop_coefficients_hash", coefficients_hash)
+                self._logger.info(
+                    "processor built: target=%s reason=%s processor_id=%s signature=%s coefficients_hash=%s bands=%s",
+                    profile.profile_id,
+                    reason,
+                    id(processor),
+                    signature,
+                    coefficients_hash,
+                    len(eq_profile.freqs_hz),
+                )
+                accepted = self._engine.set_processor(processor, reason=reason, signature=signature)
+                if accepted:
+                    self._processor_apply_count += 1
+                engine_snapshot = self._engine.get_debug_snapshot()
+                queued = engine_snapshot.get("pendingProcessorSignature") == signature
+                applied_to_audio = not queued and engine_snapshot.get("processorSignature") == signature
+                apply_status = "queued" if queued else ("bypass" if not self._processing_enabled else "processing")
+                if queued:
+                    self._logger.info(
+                        "processor queued: target=%s reason=%s revision=%s processor_id=%s signature=%s queued_at_ns=%s",
+                        profile.profile_id,
+                        reason,
+                        engine_snapshot.get("pendingProcessorRevision"),
+                        engine_snapshot.get("pendingProcessorIdentity"),
+                        signature,
+                        engine_snapshot.get("pendingProcessorQueuedAtNs"),
+                    )
+
+            self._last_processor_signature = signature
 
             self._runtime_profile_status = RuntimeProfileStatusSnapshot(
                 active_profile_id=profile.profile_id,
@@ -670,6 +1143,12 @@ class AudioRuntimeController:
                     "profileId": profile.profile_id,
                     "profileName": profile.name,
                     "profileParams": profile.params.to_dict(),
+                    "profileParametersHash": params_hash,
+                    **self._processor_diagnostics(
+                        signature=signature,
+                        coefficients_hash=coefficients_hash,
+                        reason=reason,
+                    ),
                 },
             )
             self._write_audio_diagnostic(
@@ -710,10 +1189,19 @@ class AudioRuntimeController:
             )
             return self.get_runtime_profile_status()
 
-    def set_processing_enabled(self, enabled: bool, profile: SavedProfile | None, config: EngineConfig) -> RuntimeProfileStatusSnapshot:
-        self._processing_enabled = bool(enabled)
-        self._logger.info("processing_enabled changed: %s", self._processing_enabled)
-        return self.apply_active_profile(profile, config)
+    def set_processing_enabled(
+        self,
+        enabled: bool,
+        profile: SavedProfile | None,
+        config: EngineConfig,
+        *,
+        reason: str = "runtime_profile_sync",
+    ) -> RuntimeProfileStatusSnapshot:
+        next_enabled = bool(enabled)
+        if self._processing_enabled != next_enabled:
+            self._logger.info("processing_enabled changed: %s reason=%s", next_enabled, reason)
+        self._processing_enabled = next_enabled
+        return self.apply_active_profile(profile, config, reason=reason)
 
     def apply_session_preview(
         self,
@@ -723,27 +1211,113 @@ class AudioRuntimeController:
         params: PerceptualParams,
         label: str,
         config: EngineConfig,
+        frequencies: list[float] | None = None,
+        eq_db: list[float] | None = None,
+        preamp_db: float = 0.0,
+        curve_source: str | None = None,
     ) -> SessionPreviewStatusSnapshot:
+        reason = f"session_preview:{target}"
+        has_runtime_curve = len(frequencies or []) == 23 and len(eq_db or []) == 23
+        source_curve_hash = self._stable_hash({
+            "frequencies": frequencies,
+            "eqDb": eq_db,
+            "preampDb": preamp_db,
+        }) if has_runtime_curve else None
+        signature = self._runtime_processor_signature(
+            mode="eq",
+            config=config,
+            profile_id=f"session-preview:{session_id}:{target}",
+            params=params,
+            curve_hash=source_curve_hash,
+        )
+        params_hash = self._stable_hash(params.to_dict())
         self._logger.info("session preview requested: session_id=%s target=%s label=%s", session_id, target, label)
-        preview_params = self._apply_diagnostic_preview_transform(target=target, params=params)
+        if self._processor_signature_is_current(signature):
+            self._processor_skip_count += 1
+            self._session_preview_status.diagnostics = {
+                **self._session_preview_status.diagnostics,
+                **self._processor_diagnostics(
+                    signature=signature,
+                    coefficients_hash=self._session_preview_status.diagnostics.get("coefficientsHash"),
+                    reason=reason,
+                    idempotent_skip=True,
+                ),
+                "profileParametersHash": params_hash,
+            }
+            self._logger.info(
+                "session preview apply skipped (unchanged): session_id=%s target=%s signature=%s",
+                session_id,
+                target,
+                signature,
+            )
+            return self.get_session_preview_status()
         try:
-            eq_profile, eq_curve = self._build_eq_profile_from_params(
+            if not has_runtime_curve:
+                raise ValueError("Session preview requires the production mapper 23-band EQ curve")
+            eq_profile, eq_curve = self._build_eq_profile_from_curve(
                 profile_id=f"session-preview:{session_id}:{target}",
                 label=label,
-                params=preview_params,
+                frequencies=list(frequencies or []),
+                eq_db=list(eq_db or []),
+                preamp_db=float(preamp_db),
             )
+            curve_hash = self._coefficients_hash(eq_profile)
+            coefficients_hash = None
             applied_to_audio = False
             apply_status = "ready"
             if self._engine is not None:
-                processor = self._create_equalizer_processor(
-                    samplerate=int(config.audio.sample_rate),
-                    channels=int(config.audio.channels),
-                    eq_profile=eq_profile,
+                processor = self._tag_processor(
+                    self._create_equalizer_processor(
+                        samplerate=int(config.audio.sample_rate),
+                        channels=int(config.audio.channels),
+                        eq_profile=eq_profile,
+                    ),
+                    signature=signature,
+                    coefficients_hash=curve_hash,
+                    reason=reason,
                 )
-                self._engine.set_processor(processor)
-                applied_to_audio = True
-                apply_status = "applied"
-                self._logger.info("session preview applied to running audio engine: session_id=%s target=%s", session_id, target)
+                coefficients_hash = getattr(processor, "_earloop_coefficients_hash", None)
+                self._logger.info(
+                    "processor built: target=%s reason=%s processor_id=%s signature=%s curve_hash=%s coefficients_hash=%s bands=%s",
+                    target,
+                    reason,
+                    id(processor),
+                    signature,
+                    curve_hash,
+                    coefficients_hash,
+                    len(eq_profile.freqs_hz),
+                )
+                accepted = self._engine.set_processor(processor, reason=reason, signature=signature)
+                if accepted:
+                    self._processor_apply_count += 1
+                engine_snapshot = self._engine.get_debug_snapshot()
+                queued = engine_snapshot.get("pendingProcessorSignature") == signature
+                applied_to_audio = not queued and engine_snapshot.get("processorSignature") == signature
+                apply_status = "queued" if queued else ("processing" if applied_to_audio else "ready")
+                if queued:
+                    self._logger.info(
+                        "processor queued: target=%s reason=%s revision=%s processor_id=%s signature=%s queued_at_ns=%s",
+                        target,
+                        reason,
+                        engine_snapshot.get("pendingProcessorRevision"),
+                        engine_snapshot.get("pendingProcessorIdentity"),
+                        signature,
+                        engine_snapshot.get("pendingProcessorQueuedAtNs"),
+                    )
+                    engine_snapshot = self._wait_for_first_processed_revision(signature)
+                    first_processed = engine_snapshot.get("lastFirstProcessed") or {}
+                    if first_processed.get("signature") == signature:
+                        queued = False
+                        applied_to_audio = True
+                        apply_status = "processing"
+                else:
+                    self._logger.info(
+                        "session preview processor already current: session_id=%s target=%s processor_id=%s signature=%s",
+                        session_id,
+                        target,
+                        engine_snapshot.get("processorIdentity"),
+                        signature,
+                    )
             else:
                 self._logger.info("session preview prepared without live audio engine: session_id=%s target=%s", session_id, target)
 
@@ -769,8 +1343,16 @@ class AudioRuntimeController:
                     "target": target,
                     "label": label,
                     "requestedParams": params.to_dict(),
-                    "effectiveParams": preview_params.to_dict(),
-                    "previewSource": "diagnostic_mode" if self._diagnostic_preview_mode and target in {"A", "B"} else "session_target",
+                    "effectiveParams": params.to_dict(),
+                    "previewSource": "session_target",
+                    "curveSource": curve_source or "session_pair_23_band",
+                    "curveHash": curve_hash,
+                    "profileParametersHash": params_hash,
+                    **self._processor_diagnostics(
+                        signature=signature,
+                        coefficients_hash=coefficients_hash,
+                        reason=reason,
+                    ),
                 },
             )
             self._write_audio_diagnostic(
@@ -780,7 +1362,7 @@ class AudioRuntimeController:
                 target=target,
                 label=label,
                 requestedParams=params.to_dict(),
-                effectiveParams=preview_params.to_dict(),
+                effectiveParams=params.to_dict(),
                 diagnostics=self._session_preview_status.diagnostics,
             )
             return self.get_session_preview_status()
@@ -803,7 +1385,7 @@ class AudioRuntimeController:
                     "target": target,
                     "label": label,
                     "requestedParams": params.to_dict(),
-                    "effectiveParams": preview_params.to_dict(),
+                    "effectiveParams": params.to_dict(),
                 },
             )
             self._write_audio_diagnostic(
@@ -813,50 +1395,72 @@ class AudioRuntimeController:
                 target=target,
                 label=label,
                 requestedParams=params.to_dict(),
-                effectiveParams=preview_params.to_dict(),
+                effectiveParams=params.to_dict(),
                 diagnostics=self._session_preview_status.diagnostics,
             )
             return self.get_session_preview_status()
 
     def _resolve_device_index(
         self,
-        audio_engine_cls: type[Any],
         configured_device: str,
         *,
+        devices: list[Any],
+        hostapis: list[Any],
         require_input: bool = False,
         require_output: bool = False,
+        configured_name: str | None = None,
+        configured_hostapi: str | None = None,
     ) -> int:
-        devices = audio_engine_cls.list_devices()
-        if configured_device.isdigit():
-            direct_index = int(configured_device)
-            if 0 <= direct_index < len(devices):
-                device = devices[direct_index]
-                if require_input and int(device.get("max_input_channels", 0)) <= 0:
-                    raise LookupError(f"Configured input device is unavailable: {configured_device}")
-                if require_output and int(device.get("max_output_channels", 0)) <= 0:
-                    raise LookupError(f"Configured output device is unavailable: {configured_device}")
-                return direct_index
-        exact_match: int | None = None
-        fuzzy_match: int | None = None
-        configured_key = configured_device.casefold()
-
+        kind = "input" if require_input else "output"
+        endpoint_ids = self._load_windows_endpoint_ids_by_name()
+        identity_occurrences: dict[tuple[str, str, str], int] = {}
+        candidates: list[tuple[int, str, str | None, str, str | None]] = []
         for index, device in enumerate(devices):
-            name = str(device.get("name", ""))
             if require_input and int(device.get("max_input_channels", 0)) <= 0:
                 continue
             if require_output and int(device.get("max_output_channels", 0)) <= 0:
                 continue
-            name_key = name.casefold()
-            if name_key == configured_key:
-                exact_match = index
-                break
-            if configured_key and configured_key in name_key and fuzzy_match is None:
-                fuzzy_match = index
+            name = str(device.get("name", index))
+            hostapi = self._resolve_hostapi_name(device=device, hostapis=hostapis)
+            device_id, endpoint_id = self._catalog_device_identity(
+                index=index,
+                label=name,
+                kind=kind,
+                hostapi=hostapi,
+                endpoint_ids=endpoint_ids,
+                occurrences=identity_occurrences,
+            )
+            candidates.append((index, device_id, endpoint_id, name, hostapi))
 
-        resolved = exact_match if exact_match is not None else fuzzy_match
-        if resolved is None:
-            raise LookupError(f"Configured audio device is unavailable: {configured_device}")
-        return resolved
+        # PortAudio indexes are deliberately not accepted as persisted identity.
+        # They are only returned after resolving a live endpoint in this process.
+        if configured_device and not configured_device.isdigit():
+            stable_matches = [
+                candidate for candidate in candidates
+                if configured_device in {candidate[1], candidate[2]}
+            ]
+            if len(stable_matches) == 1:
+                return stable_matches[0][0]
+            if len(stable_matches) > 1:
+                raise LookupError(f"Configured {kind} device is ambiguous: {configured_device}")
+
+        saved_name = configured_name or (configured_device if not configured_device.isdigit() else None)
+        normalized_name = self._normalize_device_name(saved_name)
+        normalized_hostapi = self._normalize_device_name(configured_hostapi)
+        name_matches = [
+            candidate for candidate in candidates
+            if normalized_name
+            and self._normalize_device_name(candidate[3]) == normalized_name
+            and (
+                not normalized_hostapi
+                or self._normalize_device_name(candidate[4]) == normalized_hostapi
+            )
+        ]
+        if len(name_matches) == 1:
+            return name_matches[0][0]
+        if len(name_matches) > 1:
+            raise LookupError(f"Configured {kind} device name is ambiguous: {saved_name}")
+        raise LookupError(f"Configured {kind} device is unavailable: {configured_device}")
 
     def _resolve_capture_route(
         self,
@@ -867,18 +1471,26 @@ class AudioRuntimeController:
         hostapis: list[Any],
     ) -> ResolvedCaptureRoute:
         output_index = self._resolve_device_index(
-            audio_engine_cls,
             desired.output_device_id,
+            devices=devices,
+            hostapis=hostapis,
             require_output=True,
+            configured_name=desired.output_device_name,
+            configured_hostapi=desired.output_device_hostapi,
         )
         output_label = self._describe_device(index=output_index, device=devices[output_index], hostapis=hostapis)
 
         if desired.capture_source_type == "input":
             capture_index = self._resolve_device_index(
-                audio_engine_cls,
                 desired.capture_device_id,
+                devices=devices,
+                hostapis=hostapis,
                 require_input=True,
+                configured_name=desired.capture_device_name,
+                configured_hostapi=desired.capture_device_hostapi,
             )
+            if capture_index == output_index:
+                raise ValueError("Capture and output devices resolve to the same audio endpoint")
             capture_label = self._describe_device(index=capture_index, device=devices[capture_index], hostapis=hostapis)
             return ResolvedCaptureRoute(
                 capture_source_type="input",
@@ -896,11 +1508,41 @@ class AudioRuntimeController:
         if desired.capture_source_type != "render_loopback":
             raise ValueError(f"Unsupported capture source type: {desired.capture_source_type}")
 
+        live_loopback = self._find_live_loopback_microphone(desired.capture_device_id)
+        if live_loopback is not None:
+            loopback_endpoint_id = str(live_loopback.id)
+            try:
+                output_endpoint_id = self._resolve_loopback_endpoint_id(
+                    render_name=str(devices[output_index].get("name", output_index)),
+                )
+            except LookupError:
+                output_endpoint_id = None
+            if loopback_endpoint_id == output_endpoint_id:
+                raise ValueError("Capture render endpoint and output device resolve to the same audio endpoint")
+            render_name = str(live_loopback.name)
+            return ResolvedCaptureRoute(
+                capture_source_type="render_loopback",
+                capture_strategy=NATIVE_LOOPBACK_STRATEGY,
+                capture_config_device_id=desired.capture_device_id,
+                capture_runtime_device_id=loopback_endpoint_id,
+                capture_runtime_index=None,
+                output_device_id=desired.output_device_id,
+                output_index=output_index,
+                capture_label=f"Core Audio '{render_name}' endpoint={loopback_endpoint_id}",
+                capture_runtime_label=f"loopback:{loopback_endpoint_id}",
+                output_label=output_label,
+            )
+
         render_index = self._resolve_device_index(
-            audio_engine_cls,
             desired.capture_device_id,
+            devices=devices,
+            hostapis=hostapis,
             require_output=True,
+            configured_name=desired.capture_device_name,
+            configured_hostapi=desired.capture_device_hostapi,
         )
+        if render_index == output_index:
+            raise ValueError("Capture render endpoint and output device resolve to the same audio endpoint")
         render_hostapi = self._resolve_hostapi_name(device=devices[render_index], hostapis=hostapis)
         if not self._is_wasapi_hostapi(render_hostapi):
             raise ValueError("Render loopback capture requires a Windows WASAPI render endpoint")
@@ -929,17 +1571,74 @@ class AudioRuntimeController:
         if import_error is not None or soundcard_runtime is None:
             raise LookupError(import_error or LOOPBACK_UNSUPPORTED_REASON)
         normalized_render_name = self._normalize_loopback_name(render_name)
+        matches = [
+            str(microphone.id)
+            for microphone in soundcard_runtime.all_microphones(include_loopback=True)
+            if getattr(microphone, "isloopback", False)
+            and self._normalize_loopback_name(microphone.name) == normalized_render_name
+        ]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise LookupError(f"Loopback endpoint name is ambiguous: {render_name}")
+        raise LookupError(LOOPBACK_UNSUPPORTED_REASON)
+
+    def _find_live_loopback_microphone(self, endpoint_id: str):
+        soundcard_runtime, import_error = self._load_soundcard_runtime()
+        if import_error is not None or soundcard_runtime is None:
+            return None
         for microphone in soundcard_runtime.all_microphones(include_loopback=True):
             if not getattr(microphone, "isloopback", False):
                 continue
-            if self._normalize_loopback_name(microphone.name) == normalized_render_name:
-                return str(microphone.id)
-        raise LookupError(LOOPBACK_UNSUPPORTED_REASON)
+            if str(microphone.id) == endpoint_id:
+                return microphone
+        return None
 
     def _load_device_catalog(self, audio_engine_cls: type[Any]) -> tuple[list[Any], list[Any]]:
         import sounddevice as sd
 
         return list(audio_engine_cls.list_devices()), list(sd.query_hostapis())
+
+    def _load_windows_endpoint_ids_by_name(self) -> dict[str, dict[str, list[str]]]:
+        result: dict[str, dict[str, list[str]]] = {"input": {}, "output": {}}
+        soundcard_runtime, import_error = self._load_soundcard_runtime()
+        if import_error is not None or soundcard_runtime is None:
+            return result
+        try:
+            endpoint_groups = {
+                "input": soundcard_runtime.all_microphones(include_loopback=False),
+                "output": soundcard_runtime.all_speakers(),
+            }
+            for kind, endpoints in endpoint_groups.items():
+                for endpoint in endpoints:
+                    key = self._normalize_device_name(endpoint.name)
+                    if key:
+                        result[kind].setdefault(key, []).append(str(endpoint.id))
+        except Exception:
+            self._logger.exception("Windows endpoint identity enumeration failed")
+        return result
+
+    def _catalog_device_identity(
+        self,
+        *,
+        index: int,
+        label: str,
+        kind: Literal["input", "output"],
+        hostapi: str | None,
+        endpoint_ids: dict[str, dict[str, list[str]]],
+        occurrences: dict[tuple[str, str, str], int],
+    ) -> tuple[str, str | None]:
+        normalized_name = self._normalize_device_name(label)
+        matching_endpoint_ids = endpoint_ids[kind].get(normalized_name, []) if self._is_wasapi_hostapi(hostapi) else []
+        endpoint_id = matching_endpoint_ids[0] if len(matching_endpoint_ids) == 1 else None
+        if endpoint_id:
+            return endpoint_id, endpoint_id
+        normalized_hostapi = self._normalize_device_name(hostapi) or "unknown"
+        occurrence_key = (kind, normalized_hostapi, normalized_name)
+        occurrence = occurrences.get(occurrence_key, 0)
+        occurrences[occurrence_key] = occurrence + 1
+        digest = hashlib.sha256(f"{kind}\0{normalized_hostapi}\0{normalized_name}".encode("utf-8")).hexdigest()[:16]
+        return f"portaudio:{kind}:{digest}:{occurrence}", None
 
     def _resolve_hostapi_name(self, *, device: Any, hostapis: list[Any]) -> str | None:
         hostapi_index = int(device.get("hostapi", -1))
@@ -998,12 +1697,15 @@ class AudioRuntimeController:
         output_indexes_by_id: dict[str, int],
     ) -> None:
         soundcard_runtime, import_error = self._load_soundcard_runtime()
-        loopback_ids_by_name: dict[str, str] = {}
+        loopback_ids_by_name: dict[str, list[str]] = {}
         if import_error is None and soundcard_runtime is not None:
             for microphone in soundcard_runtime.all_microphones(include_loopback=True):
                 if not getattr(microphone, "isloopback", False):
                     continue
-                loopback_ids_by_name[self._normalize_loopback_name(microphone.name)] = str(microphone.id)
+                loopback_ids_by_name.setdefault(
+                    self._normalize_loopback_name(microphone.name),
+                    [],
+                ).append(str(microphone.id))
         for output_info in outputs:
             output_info.supports_loopback = False
             output_info.loopback_input_device_id = None
@@ -1014,13 +1716,46 @@ class AudioRuntimeController:
             hostapi_name = self._resolve_hostapi_name(device=devices[output_index], hostapis=hostapis)
             if not self._is_wasapi_hostapi(hostapi_name):
                 continue
-            endpoint_id = loopback_ids_by_name.get(
+            endpoint_matches = loopback_ids_by_name.get(
                 self._normalize_loopback_name(str(devices[output_index].get("name", output_index))),
+                [],
             )
-            if endpoint_id is None:
+            if len(endpoint_matches) != 1:
                 continue
+            endpoint_id = endpoint_matches[0]
             output_info.supports_loopback = True
             output_info.loopback_endpoint_id = endpoint_id
+
+    def _append_live_loopback_devices(self, *, outputs: list[AudioDeviceInfo]) -> None:
+        """Merge live Core Audio loopback endpoints missing from PortAudio's cached catalog."""
+        soundcard_runtime, import_error = self._load_soundcard_runtime()
+        if import_error is not None or soundcard_runtime is None:
+            return
+        represented_endpoint_ids = {
+            output.loopback_endpoint_id
+            for output in outputs
+            if output.loopback_endpoint_id
+        }
+        for microphone in soundcard_runtime.all_microphones(include_loopback=True):
+            if not getattr(microphone, "isloopback", False):
+                continue
+            endpoint_id = str(microphone.id)
+            if endpoint_id in represented_endpoint_ids:
+                continue
+            outputs.append(AudioDeviceInfo(
+                device_id=endpoint_id,
+                label=str(microphone.name),
+                kind="output",
+                is_default=False,
+                hostapi=WASAPI_HOSTAPI_NAME,
+                max_input_channels=0,
+                max_output_channels=0,
+                default_sample_rate=None,
+                supports_loopback=True,
+                loopback_endpoint_id=endpoint_id,
+                endpoint_id=endpoint_id,
+            ))
+            represented_endpoint_ids.add(endpoint_id)
 
     def _find_pair_sample_rates(
         self,
@@ -1069,18 +1804,10 @@ class AudioRuntimeController:
         capture_route: ResolvedCaptureRoute,
     ) -> tuple[EngineAudioConfig, list[int]]:
         output_device = devices[capture_route.output_index]
-        output_hostapi = self._resolve_hostapi_name(device=output_device, hostapis=hostapis)
         if capture_route.capture_source_type == "input":
             input_device = devices[capture_route.capture_runtime_index]
-            input_hostapi = self._resolve_hostapi_name(device=input_device, hostapis=hostapis)
         else:
             input_device = output_device
-            input_hostapi = output_hostapi
-        if input_hostapi != output_hostapi:
-            raise ValueError(
-                f"Input/output host API mismatch: input={input_hostapi or 'unknown'}, output={output_hostapi or 'unknown'}"
-            )
-
         requested_sample_rate = self._safe_int(desired.sample_rate)
         sample_rate_candidates = self._build_sample_rate_candidates(
             capture_route=capture_route,
@@ -1096,6 +1823,10 @@ class AudioRuntimeController:
                 output_device_id=desired.output_device_id,
                 sample_rate=str(sample_rate_candidates[0]),
                 channels=desired.channels,
+                capture_device_name=desired.capture_device_name,
+                capture_device_hostapi=desired.capture_device_hostapi,
+                output_device_name=desired.output_device_name,
+                output_device_hostapi=desired.output_device_hostapi,
             ),
             sample_rate_candidates,
         )
@@ -1247,6 +1978,10 @@ class AudioRuntimeController:
             normalized = normalized.replace(token, "")
         return " ".join(normalized.split())
 
+    @staticmethod
+    def _normalize_device_name(name: Any) -> str:
+        return " ".join(str(name or "").strip().casefold().split())
+
     def _check_loopback_settings(self, *, loopback_endpoint_id: str, samplerate: int, channels: int) -> None:
         try:
             soundcard_runtime, import_error = self._load_soundcard_runtime()
@@ -1297,16 +2032,31 @@ class AudioRuntimeController:
 
     def _build_processor_for_config(self, *, passthrough_processor_cls: type[Any], samplerate: int, channels: int) -> Any:
         if not self._processing_enabled or self._pending_eq_profile is None:
-            return passthrough_processor_cls()
-        return self._create_equalizer_processor(samplerate=samplerate, channels=channels, eq_profile=self._pending_eq_profile)
+            processor = passthrough_processor_cls()
+        else:
+            processor = self._create_equalizer_processor(samplerate=samplerate, channels=channels, eq_profile=self._pending_eq_profile)
+        if self._pending_processor_signature is None:
+            return processor
+        return self._tag_processor(
+            processor,
+            signature=self._pending_processor_signature,
+            coefficients_hash=self._pending_coefficients_hash,
+            reason="audio_engine_start",
+        )
 
     def _create_equalizer_processor(self, *, samplerate: int, channels: int, eq_profile: Any) -> Any:
         from earloop.audio.processors import EqualizerProcessor
 
+        _, fitted = self._fit_eq_curve(
+            samplerate=samplerate,
+            frequencies=eq_profile.freqs_hz,
+            eq_db=eq_profile.gains_db,
+        )
         return EqualizerProcessor(
             samplerate=samplerate,
             channels=channels,
             initial_profile=eq_profile,
+            fitted_result=fitted,
         )
 
     def _create_passthrough_processor(self) -> Any:
@@ -1315,11 +2065,51 @@ class AudioRuntimeController:
         return PassthroughProcessor()
 
     def _build_eq_profile(self, profile: SavedProfile) -> tuple[Any, Any]:
-        return self._build_eq_profile_from_params(
+        if len(profile.frequencies) != 23 or len(profile.eq_db) != 23:
+            raise ValueError("Active profile requires the production mapper 23-band EQ curve")
+        return self._build_eq_profile_from_curve(
             profile_id=profile.profile_id,
             label=profile.name,
-            params=profile.params,
+            frequencies=profile.frequencies,
+            eq_db=profile.eq_db,
+            preamp_db=profile.preamp_db,
         )
+
+    def _build_eq_profile_from_curve(
+        self,
+        *,
+        profile_id: str,
+        label: str,
+        frequencies: list[float],
+        eq_db: list[float],
+        preamp_db: float,
+    ) -> tuple[Any, Any]:
+        import numpy as np
+        from earloop.audio.processors import EqProfile
+        from earloop.ml.types import EqCurve
+
+        freqs = np.asarray(frequencies, dtype=np.float64)
+        gains = np.asarray(eq_db, dtype=np.float64)
+        if freqs.ndim != 1 or gains.ndim != 1 or freqs.size != 23 or gains.size != 23:
+            raise ValueError("Runtime EQ curve must contain exactly 23 matching frequency and gain values")
+        if np.any(freqs <= 0.0) or np.any(np.diff(freqs) <= 0.0):
+            raise ValueError("Runtime EQ frequencies must be positive and strictly increasing")
+        if not np.all(np.isfinite(gains)) or not np.isfinite(preamp_db):
+            raise ValueError("Runtime EQ curve contains non-finite values")
+
+        eq_curve = EqCurve(
+            freqs_hz=freqs.astype(np.float32),
+            gains_db=gains.astype(np.float32),
+            preamp_db=float(preamp_db),
+        )
+        eq_profile = EqProfile(
+            profile_id=abs(hash(profile_id)) % (10 ** 9),
+            freqs_hz=freqs,
+            gains_db=gains,
+            preamp_db=float(preamp_db),
+            name=label,
+        )
+        return eq_profile, eq_curve
 
     def _build_eq_profile_from_params(self, *, profile_id: str, label: str, params: PerceptualParams) -> tuple[Any, Any]:
         import numpy as np

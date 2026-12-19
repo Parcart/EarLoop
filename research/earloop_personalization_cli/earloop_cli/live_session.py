@@ -20,7 +20,7 @@ from personalization.contract_feedback import apply_feedback_to_model, apply_fee
 from personalization.contract_mapper import FREQS_23_DEFAULT
 from personalization.contract_metrics import mapped_curve_metrics, mapped_pair_metrics, curve_metrics
 from personalization.contract_pair_generator import ContractPairConfig, ContractPairGenerator
-from personalization.contract_session import ContractSessionConfig, _select_pair_source, _feedback_phase_params
+from personalization.contract_session import ContractSessionConfig, _select_pair_source, _feedback_phase_params, is_soft_stop_candidate
 from personalization.preference_model import LogisticDistancePreferenceModel
 from personalization.preference_update import update_state_from_choice
 from personalization.state import FEATURE_NAMES_8D, init_preference_state
@@ -118,18 +118,6 @@ def _print_z(title: str, z) -> None:
     print(f"\n{title}")
     for name, value in zip(FEATURE_NAMES_8D, z):
         print(f"  {name:>11}: {value: .3f}")
-
-
-def _is_soft_stop_candidate(step: int, cfg: ContractSessionConfig, state, update_norm: float, recent_update_norms: list[float]) -> bool:
-    if step < int(cfg.min_ready_step):
-        return False
-    mean_std = float(np.mean(state.z_std))
-    std_ok = mean_std <= float(cfg.ready_mean_std_threshold)
-    update_ok = float(update_norm) <= float(cfg.ready_update_norm_threshold)
-    plateau_ok = False
-    if len(recent_update_norms) >= 4:
-        plateau_ok = float(np.mean(recent_update_norms[-4:])) <= float(cfg.ready_update_norm_threshold) * 0.72
-    return bool(std_ok and (update_ok or plateau_ok))
 
 
 class LivePersonalizationSession:
@@ -945,7 +933,13 @@ class LivePersonalizationSession:
 
                 update_norm = float(np.linalg.norm(self.state.z_mean - state_before.z_mean))
                 self.recent_update_norms.append(update_norm)
-                if self.ready_step is None and _is_soft_stop_candidate(step, self.session_cfg, self.state, update_norm, self.recent_update_norms):
+                if self.ready_step is None and is_soft_stop_candidate(
+                    step=step,
+                    cfg=self.session_cfg,
+                    state=self.state,
+                    update_norm=update_norm,
+                    recent_update_norms=self.recent_update_norms,
+                ):
                     self.ready_step = int(step)
                     ready_marker_set = True
                 else:

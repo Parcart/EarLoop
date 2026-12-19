@@ -5,12 +5,15 @@ import tailwindcss from "@tailwindcss/vite"
 import { defineConfig } from "vite"
 import { earloopEngineBridgePlugin } from "./dev/engine-bridge"
 
-const packageJson = JSON.parse(readFileSync(path.resolve(__dirname, "./package.json"), "utf-8")) as { version: string }
+const packageJson = JSON.parse(readFileSync(path.resolve(__dirname, "./package.json"), "utf-8")) as {
+  version: string
+  earloopDisplayVersion?: string
+}
 
 export default defineConfig({
   base: "./",
   define: {
-    __APP_VERSION__: JSON.stringify(packageJson.version),
+    __APP_VERSION__: JSON.stringify(packageJson.earloopDisplayVersion ?? packageJson.version),
   },
   plugins: [react(), tailwindcss(), earloopEngineBridgePlugin()],
   resolve: {

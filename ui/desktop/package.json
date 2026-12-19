@@ -1,11 +1,15 @@
 {
   "name": "desktop",
   "productName": "EarLoop",
-  "version": "0.3.0-beta.1",
+  "version": "0.5.0-beta.1",
+  "earloopDisplayVersion": "0.5.0.beta.1",
   "description": "EarLoop desktop launcher",
+  "author": "Parcart",
   "main": "main.js",
   "scripts": {
-    "build": "electron-builder"
+    "prebuild": "python ../../scripts/build_test_package.py --sync-version-only && npm --prefix .. run startup:sync",
+    "build": "electron-builder --dir",
+    "test": "node --test --test-isolation=none *.test.js"
   },
   "type": "commonjs",
   "build": {
@@ -14,12 +18,17 @@
       "output": "../../dist/desktop"
     },
     "win": {
-      "target": "portable"
+      "icon": "assets/earloop-app-icon.ico"
     },
     "files": [
       "main.js",
+      "app-bridge.js",
       "preload.js",
-      "splash.html"
+      "desktop-controller.js",
+      "worker-process-client.js",
+      "assets/**/*",
+      "splash.html",
+      "startup/**/*"
     ],
     "extraResources": [
       {

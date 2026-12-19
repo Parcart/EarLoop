@@ -180,6 +180,30 @@ def _is_ready(
     return bool(mean_std_ok and update_ok and (distance_ok or plateau_ok))
 
 
+def is_soft_stop_candidate(
+    *,
+    step: int,
+    cfg: ContractSessionConfig,
+    state: PreferenceState,
+    update_norm: float,
+    recent_update_norms: list[float],
+) -> bool:
+    """Shared live/desktop soft-stop heuristic.
+
+    This remains a recommendation only: callers decide whether to prompt and
+    must never finalize a session solely because this returns ``True``.
+    """
+    if step < int(cfg.min_ready_step):
+        return False
+    mean_std = float(np.mean(state.z_std))
+    std_ok = mean_std <= float(cfg.ready_mean_std_threshold)
+    update_ok = float(update_norm) <= float(cfg.ready_update_norm_threshold)
+    plateau_ok = False
+    if len(recent_update_norms) >= 4:
+        plateau_ok = float(np.mean(recent_update_norms[-4:])) <= float(cfg.ready_update_norm_threshold) * 0.72
+    return bool(std_ok and (update_ok or plateau_ok))
+
+
 def _selected_lr(pair_meta: dict, choice: str, cfg: ContractSessionConfig, ready_active: bool) -> float:
     source_group = str(pair_meta.get("source_group", ""))
     direct_role = pair_meta.get("selected_direct_role")

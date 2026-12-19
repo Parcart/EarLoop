@@ -3,8 +3,10 @@ import { mockEngineApi } from "@/lib/api/engine.mock";
 import type {
   AudioDevicesCatalog,
   CreateSessionInput,
+  ContinueSessionInput,
   DeleteProfileInput,
   EngineApi,
+  EngineBootstrapData,
   EngineBridgeTransport,
   EngineConfig,
   EngineDomainState,
@@ -14,6 +16,12 @@ import type {
   EngineTransportResponse,
   GenerateNextPairInput,
   MainRuntimeState,
+  MapProfileParamsInput,
+  MapperCurveResult,
+  PreparedHistoricalResult,
+  PrepareHistoricalResultInput,
+  PrepareSessionPreviewsInput,
+  PrepareSessionPreviewsResult,
   PreviewSessionTargetInput,
   SaveProfileInput,
   SaveProfileFromSessionInput,
@@ -26,6 +34,9 @@ import type {
   UpdateProfileInput,
 } from "@/lib/api/engine.types";
 import type { SavedProfile } from "@/lib/types/ui";
+
+const AUDIO_DEVICE_ENUMERATION_ATTEMPTS = 3;
+const AUDIO_DEVICE_ENUMERATION_RETRY_DELAY_MS = 400;
 
 function resolveDesktopController() {
   return window.earloopDesktop?.controller ?? null;
@@ -58,6 +69,12 @@ function reportTransportIssue(command: EngineTransportCommand, error: string, fa
   };
   console.error(`[engine-adapter] ${command}: ${error}`);
   window.dispatchEvent(new CustomEvent("earloop:transport-error", { detail }));
+}
+
+function isMockFallbackExplicitlyEnabled(): boolean {
+  const viteEnv = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
+  return viteEnv?.VITE_ENGINE_ALLOW_MOCK_FALLBACK === "1"
+    || Boolean(window.earloopDesktop?.flags?.startupVisualDebug);
 }
 
 function createDesktopControllerTransport(): SyncBridgeTransport {
@@ -181,10 +198,42 @@ function callTransportSync<TResponse>(
 ): TResponse {
   const response = transport.requestSync(message as never) as EngineTransportResponse;
   if (!response.ok || response.data === undefined) {
-    reportTransportIssue(message.command, response.error ?? "Unknown bridge error", true);
-    return runFallback();
+    const error = response.error ?? "Unknown bridge error";
+    const fallbackUsed = isMockFallbackExplicitlyEnabled();
+    reportTransportIssue(message.command, error, fallbackUsed);
+    if (fallbackUsed) return runFallback();
+    throw new Error(`Engine bridge error (${message.command}): ${error}`);
   }
   return response.data as TResponse;
+}
+
+async function callTransport<TCommand extends EngineTransportCommand>(
+  transport: EngineBridgeTransport,
+  message: EngineTransportRequest<TCommand>,
+  runFallback: () => EngineTransportResponse<TCommand>["data"],
+): Promise<NonNullable<EngineTransportResponse<TCommand>["data"]>> {
+  try {
+    const response = await transport.request(message);
+    if (response.ok && response.data !== undefined) {
+      return response.data as NonNullable<EngineTransportResponse<TCommand>["data"]>;
+    }
+    const error = response.error ?? "Unknown bridge error";
+    const fallbackUsed = isMockFallbackExplicitlyEnabled();
+    reportTransportIssue(message.command, error, fallbackUsed);
+    if (!fallbackUsed) throw new Error(`Engine bridge error (${message.command}): ${error}`);
+  } catch (error) {
+    if (!isMockFallbackExplicitlyEnabled()) throw error;
+    reportTransportIssue(message.command, error instanceof Error ? error.message : String(error), true);
+  }
+  return runFallback() as NonNullable<EngineTransportResponse<TCommand>["data"]>;
+}
+
+function normalizeEngineStatus(status: EngineStatus | (EngineStatus & { startupSteps?: readonly string[] })): EngineStatus {
+  const legacyStartupSteps = "startupSteps" in status ? status.startupSteps : undefined;
+  return {
+    ...status,
+    sessionStartupSteps: status.sessionStartupSteps ?? legacyStartupSteps ?? [],
+  };
 }
 
 export function createEngineAdapter(
@@ -196,10 +245,17 @@ export function createEngineAdapter(
       return callTransportSync(transport, { command: "getMainState", payload: undefined }, () => fallback.getMainState());
     },
     getEngineStatus(): EngineStatus {
-      return callTransportSync(transport, { command: "getEngineStatus", payload: undefined }, () => fallback.getEngineStatus());
+      return normalizeEngineStatus(callTransportSync(transport, { command: "getEngineStatus", payload: undefined }, () => fallback.getEngineStatus()));
     },
     listAudioDevices(): AudioDevicesCatalog {
       return callTransportSync(transport, { command: "listAudioDevices", payload: undefined }, () => fallback.listAudioDevices());
+    },
+    getDefaultRenderEndpoint() {
+      return callTransportSync(
+        transport,
+        { command: "getDefaultRenderEndpoint", payload: undefined },
+        () => fallback.getDefaultRenderEndpoint(),
+      );
     },
     getDomainState(): EngineDomainState {
       return callTransportSync(transport, { command: "getDomainState", payload: undefined }, () => fallback.getDomainState());
@@ -212,6 +268,12 @@ export function createEngineAdapter(
     },
     listProfiles(): SavedProfile[] {
       return callTransportSync(transport, { command: "listProfiles", payload: undefined }, () => fallback.listProfiles());
+    },
+    prepareHistoricalResult(input: PrepareHistoricalResultInput): PreparedHistoricalResult {
+      return callTransportSync(transport, { command: "prepareHistoricalResult", payload: input }, () => fallback.prepareHistoricalResult(input));
+    },
+    prepareSessionPreviews(input: PrepareSessionPreviewsInput): PrepareSessionPreviewsResult {
+      return callTransportSync(transport, { command: "prepareSessionPreviews", payload: input }, () => fallback.prepareSessionPreviews(input));
     },
     previewSessionTarget(input: PreviewSessionTargetInput): SessionPreviewStatus {
       const response = transport.requestSync({ command: "previewSessionTarget", payload: input });
@@ -236,7 +298,8 @@ export function createEngineAdapter(
             },
           };
         }
-        return fallback.previewSessionTarget(input);
+        if (isMockFallbackExplicitlyEnabled()) return fallback.previewSessionTarget(input);
+        throw new Error(`Engine bridge error (previewSessionTarget): ${error}`);
       }
       return response.data;
     },
@@ -248,6 +311,9 @@ export function createEngineAdapter(
     },
     updateProfile(input: UpdateProfileInput): SavedProfile[] {
       return callTransportSync(transport, { command: "updateProfile", payload: input }, () => fallback.updateProfile(input));
+    },
+    mapProfileParams(input: MapProfileParamsInput): MapperCurveResult {
+      return callTransportSync(transport, { command: "mapProfileParams", payload: input }, () => fallback.mapProfileParams(input));
     },
     deleteProfile(input: DeleteProfileInput): SavedProfile[] {
       return callTransportSync(transport, { command: "deleteProfile", payload: input }, () => fallback.deleteProfile(input));
@@ -261,6 +327,9 @@ export function createEngineAdapter(
     generateNextPair(input: GenerateNextPairInput): SessionSnapshot {
       return callTransportSync(transport, { command: "generateNextPair", payload: input }, () => fallback.generateNextPair(input));
     },
+    continueSession(input: ContinueSessionInput): SessionSnapshot {
+      return callTransportSync(transport, { command: "continueSession", payload: input }, () => fallback.continueSession(input));
+    },
     saveProfile(input: SaveProfileInput): SaveProfileResult {
       return callTransportSync(transport, { command: "saveProfile", payload: input }, () => fallback.saveProfile(input));
     },
@@ -272,6 +341,60 @@ export function createEngineAdapter(
 
 export const engineAdapterTransport = createDefaultTransport();
 export const adapterEngineApi = createEngineAdapter(engineAdapterTransport);
+
+export async function requestAdapterCommand<TCommand extends EngineTransportCommand>(
+  command: TCommand,
+  payload: EngineTransportRequest<TCommand>["payload"],
+): Promise<NonNullable<EngineTransportResponse<TCommand>["data"]>> {
+  return callTransport(
+    engineAdapterTransport,
+    { command, payload },
+    () => mockEngineApi[command](payload as never) as EngineTransportResponse<TCommand>["data"],
+  );
+}
+
+function waitForAudioDeviceEnumerationRetry(attempt: number): Promise<void> {
+  return new Promise((resolve) => {
+    window.setTimeout(resolve, AUDIO_DEVICE_ENUMERATION_RETRY_DELAY_MS * attempt);
+  });
+}
+
+async function listAudioDevicesForBootstrap(): Promise<AudioDevicesCatalog> {
+  let lastError: unknown = null;
+
+  for (let attempt = 1; attempt <= AUDIO_DEVICE_ENUMERATION_ATTEMPTS; attempt += 1) {
+    try {
+      return await requestAdapterCommand("listAudioDevices", undefined);
+    } catch (error) {
+      lastError = error;
+      console.warn(
+        `[engine-adapter] bootstrap audio-device enumeration attempt ${attempt}/${AUDIO_DEVICE_ENUMERATION_ATTEMPTS} failed`,
+        error,
+      );
+      if (attempt < AUDIO_DEVICE_ENUMERATION_ATTEMPTS) {
+        await waitForAudioDeviceEnumerationRetry(attempt);
+      }
+    }
+  }
+
+  console.error("[engine-adapter] bootstrap audio-device enumeration failed", lastError);
+  throw new Error("Audio-device enumeration failed during bootstrap");
+}
+
+export async function loadAdapterBootstrap(): Promise<EngineBootstrapData> {
+  const engineStatus = normalizeEngineStatus(await requestAdapterCommand("getEngineStatus", undefined));
+  const mainState = await requestAdapterCommand("getMainState", undefined);
+  const audioDevicesCatalog = await listAudioDevicesForBootstrap();
+  const engineConfig = await requestAdapterCommand("getEngineConfig", undefined);
+  const profiles = await requestAdapterCommand("listProfiles", undefined);
+  const sessionSnapshot = await requestAdapterCommand("createSession", {
+    profiles,
+    pipelineConfig: engineStatus.defaultPipelineConfig,
+    sessionBaseProfileId: engineStatus.sessionDefaultProfileId,
+    resumeExisting: true,
+  });
+  return { engineStatus, mainState, audioDevicesCatalog, engineConfig, profiles, sessionSnapshot };
+}
 
 export async function probeEngineAdapter(): Promise<boolean> {
   const controller = resolveDesktopController();

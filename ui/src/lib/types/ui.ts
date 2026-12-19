@@ -4,6 +4,17 @@ export type ListeningTarget = "base" | "A" | "B";
 export type SessionPhase = "idle" | "starting" | "ready";
 export type PairKey = "A" | "B";
 export type WavePreset = "compact" | "default" | "expanded";
+export type WaveBackgroundMode = "dynamic" | "video";
+export type WaveGlowMode = "off" | "cheap";
+export type WaveQualityPreset = "optimized" | "legacy";
+export type WaveRenderProfile = "home" | "reduced" | "paused";
+export type WaveSettings = {
+  backgroundMode: WaveBackgroundMode;
+  glowMode: WaveGlowMode;
+  qualityPreset: WaveQualityPreset;
+};
+export type AppVisibility = "visible" | "minimized" | "hidden" | "tray";
+export type WindowInteraction = "idle" | "moving" | "resizing";
 
 export type PerceptualParams = {
   bass: number;
@@ -21,10 +32,25 @@ export type PairData = {
   frequencies?: number[];
   eqDb?: number[];
   eq_db?: number[];
+  preampDb?: number;
+  preamp_db?: number;
+  preampAutoLocked?: boolean;
+  preamp_auto_locked?: boolean;
   points?: Array<{ freq: number; db: number }>;
   zContract?: number[];
   z_contract?: number[];
   debug?: Record<string, unknown>;
+};
+
+export type ProfileEditorParams = {
+  subBass: number;
+  bass: number;
+  lowmid: number;
+  warmth: number;
+  presence: number;
+  clarity: number;
+  air: number;
+  brightness: number;
 };
 
 export type PipelineConfig = {
@@ -53,6 +79,12 @@ export type SavedProfile = {
   name: string;
   params: PerceptualParams;
   pipelineConfig: PipelineConfig;
+  frequencies?: number[];
+  eqDb?: number[];
+  preampDb?: number;
+  preampAutoLocked?: boolean;
+  zContract?: number[];
+  metadata?: Record<string, unknown>;
 };
 
 export type AudioDevices = {
@@ -62,8 +94,11 @@ export type AudioDevices = {
   channels: string;
 };
 
+export type RouteApplyStatus = "idle" | "applying" | "applied" | "failed";
+
 export type AudioDeviceOption = {
   deviceId: string;
+  endpointId?: string | null;
   label: string;
   kind: "input" | "output";
   isDefault: boolean;

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+from logging.handlers import RotatingFileHandler
+import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
@@ -14,6 +16,8 @@ colorama_init()
 
 _FMT = "[%(name)s] %(levelname)s %(asctime)s - %(message)s"
 _DATE = "%d-%m-%Y %H:%M:%S"
+_RUNTIME_LOG_MAX_BYTES = 20 * 1024 * 1024
+_JSONL_LOG_MAX_BYTES = 10 * 1024 * 1024
 
 _LEVEL_COLORS = {
     logging.DEBUG: Fore.CYAN,
@@ -37,8 +41,6 @@ class ColorFormatter(logging.Formatter):
 
 def _resolve_runtime_log_path() -> Path:
     try:
-        import os
-
         configured_value = os.environ.get("EARLOOP_RUNTIME_LOG_PATH")
         runtime_log_path = Path(configured_value).expanduser().resolve() if configured_value else None
     except Exception:
@@ -50,22 +52,43 @@ def _resolve_runtime_log_path() -> Path:
     return resolve_runtime_logs_dir() / "runtime.log"
 
 
-def setup_logger(name: str, *, level: int = logging.INFO, worker_id: int | None = None) -> logging.Logger:
+def _resolve_log_level(level: int | str | None) -> int:
+    configured_level = level if level is not None else os.getenv("EARLOOP_LOG_LEVEL", "INFO")
+    if isinstance(configured_level, int):
+        return configured_level
+
+    normalized_level = configured_level.strip().upper()
+    resolved_level = logging.getLevelName(normalized_level)
+    return resolved_level if isinstance(resolved_level, int) else logging.INFO
+
+
+def setup_logger(
+    name: str,
+    *,
+    level: int | str | None = None,
+    worker_id: int | None = None,
+) -> logging.Logger:
+    resolved_level = _resolve_log_level(level)
     logger_name = f"{name}-{worker_id}" if worker_id is not None else name
     logger = logging.getLogger(logger_name)
-    logger.setLevel(level)
+    logger.setLevel(resolved_level)
     logger.propagate = False
 
     if not logger.handlers:
         stream_handler = logging.StreamHandler(stream=sys.stderr)
         stream_handler.setFormatter(ColorFormatter(_FMT, datefmt=_DATE))
-        stream_handler.setLevel(level)
+        stream_handler.setLevel(resolved_level)
         logger.addHandler(stream_handler)
 
         try:
-            file_handler = logging.FileHandler(_resolve_runtime_log_path(), encoding="utf-8")
+            file_handler = RotatingFileHandler(
+                _resolve_runtime_log_path(),
+                maxBytes=_RUNTIME_LOG_MAX_BYTES,
+                backupCount=1,
+                encoding="utf-8",
+            )
             file_handler.setFormatter(logging.Formatter(_FMT, datefmt=_DATE))
-            file_handler.setLevel(level)
+            file_handler.setLevel(resolved_level)
             logger.addHandler(file_handler)
         except Exception as exc:
             fallback_handler = logging.StreamHandler(stream=sys.stderr)
@@ -79,7 +102,7 @@ def setup_logger(name: str, *, level: int = logging.INFO, worker_id: int | None 
                 handler.setFormatter(logging.Formatter(_FMT, datefmt=_DATE))
             else:
                 handler.setFormatter(ColorFormatter(_FMT, datefmt=_DATE))
-            handler.setLevel(level)
+            handler.setLevel(resolved_level)
 
     return logger
 
@@ -94,5 +117,14 @@ def append_jsonl(path: str | Path, event_name: str, **payload: Any) -> None:
         **payload,
     }
 
+    line = json.dumps(row, ensure_ascii=False) + "\n"
+    try:
+        if file_path.exists() and file_path.stat().st_size + len(line.encode("utf-8")) > _JSONL_LOG_MAX_BYTES:
+            backup_path = file_path.with_name(f"{file_path.name}.1")
+            backup_path.unlink(missing_ok=True)
+            file_path.replace(backup_path)
+    except OSError:
+        pass
+
     with file_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        f.write(line)

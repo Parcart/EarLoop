@@ -61,12 +61,7 @@ def describe_runtime_paths() -> dict[str, str]:
 
 
 def _profile_from_dict(payload: dict[str, Any]) -> SavedProfile:
-    return SavedProfile(
-        profile_id=str(payload["id"]),
-        name=str(payload["name"]),
-        params=PerceptualParams.from_dict(payload["params"]),
-        pipeline_config=PipelineConfig.from_dict(payload["pipelineConfig"]),
-    )
+    return SavedProfile.from_dict(payload)
 
 
 def _config_from_dict(payload: dict[str, Any]) -> EngineConfig:
@@ -76,10 +71,14 @@ def _config_from_dict(payload: dict[str, Any]) -> EngineConfig:
     return EngineConfig(
         audio=EngineAudioConfig(
             capture_source_type=str(audio.get("captureSourceType", "input")),
-            capture_device_id=str(audio.get("captureDeviceId", audio["inputDeviceId"])),
+            capture_device_id=str(audio.get("captureDeviceId") or audio.get("inputDeviceId") or ""),
             output_device_id=str(audio["outputDeviceId"]),
             sample_rate=str(audio["sampleRate"]),
             channels=str(audio["channels"]),
+            capture_device_name=str(audio["captureDeviceName"]) if audio.get("captureDeviceName") else None,
+            capture_device_hostapi=str(audio["captureDeviceHostapi"]) if audio.get("captureDeviceHostapi") else None,
+            output_device_name=str(audio["outputDeviceName"]) if audio.get("outputDeviceName") else None,
+            output_device_hostapi=str(audio["outputDeviceHostapi"]) if audio.get("outputDeviceHostapi") else None,
         ),
         active_profile_id=str(defaults["activeProfileId"]),
         processing_enabled=bool(runtime.get("processingEnabled", True)),

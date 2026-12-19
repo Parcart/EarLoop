@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -18,14 +20,141 @@ REQUIREMENTS_DIR = ROOT / "requirements"
 
 BACKEND_DIST_DIR = DIST_DIR / "backend"
 DESKTOP_DIST_DIR = DIST_DIR / "desktop"
+DESKTOP_UNPACKED_DIR = DESKTOP_DIST_DIR / "win-unpacked"
 DRIVER_DIST_DIR = DIST_DIR / "driver"
 PYINSTALLER_BUILD_DIR = ROOT / "build" / "pyinstaller"
 DESKTOP_BACKEND_STAGING_DIR = DESKTOP_DIR / "backend"
 
-FINAL_DIR = RELEASE_DIR / "EarLoop-TestBuild"
-FINAL_ZIP_BASE = RELEASE_DIR / "EarLoop-TestBuild"
+UI_PACKAGE_JSON = UI_DIR / "package.json"
+UI_PACKAGE_LOCK = UI_DIR / "package-lock.json"
+DESKTOP_PACKAGE_JSON = DESKTOP_DIR / "package.json"
+DESKTOP_PACKAGE_LOCK = DESKTOP_DIR / "package-lock.json"
+ENGINE_INIT = ROOT / "src" / "earloop" / "__init__.py"
+
+
+def read_json_version(path: Path) -> str:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    version = payload.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise RuntimeError(f"Не удалось прочитать версию из {path}")
+    return version.strip()
+
+
+def read_project_version() -> str:
+    engine_source = ENGINE_INIT.read_text(encoding="utf-8")
+    match = re.search(r'__version__\s*=\s*["\']([^"\']+)["\']', engine_source)
+    if not match or not match.group(1).strip():
+        raise RuntimeError(f"Не удалось прочитать __version__ из {ENGINE_INIT}")
+    return match.group(1).strip()
+
+
+def to_npm_semver(version: str) -> str:
+    """Convert EarLoop's display version to the SemVer required by npm/Electron."""
+    normalized = version.strip()
+    semver_pattern = re.compile(
+        r"^\d+\.\d+\.\d+"
+        r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+        r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+    )
+    if semver_pattern.fullmatch(normalized):
+        return normalized
+
+    dotted_prerelease = re.fullmatch(
+        r"(\d+\.\d+\.\d+)\.(alpha|beta|rc)\.(\d+)",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if dotted_prerelease:
+        base, label, number = dotted_prerelease.groups()
+        return f"{base}-{label.lower()}.{number}"
+
+    pep440_prerelease = re.fullmatch(
+        r"(\d+\.\d+\.\d+)(a|b|rc)(\d+)",
+        normalized,
+        flags=re.IGNORECASE,
+    )
+    if pep440_prerelease:
+        base, label, number = pep440_prerelease.groups()
+        npm_label = {"a": "alpha", "b": "beta", "rc": "rc"}[label.lower()]
+        return f"{base}-{npm_label}.{number}"
+
+    raise RuntimeError(
+        f"Версия {version!r} не преобразуется в npm SemVer. "
+        "Используйте X.Y.Z, X.Y.Z.beta.N или X.Y.Z-beta.N."
+    )
+
+
+def sync_json_version(
+    path: Path,
+    version: str,
+    *,
+    lockfile: bool = False,
+    display_version: str | None = None,
+) -> bool:
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    changed = payload.get("version") != version
+    payload["version"] = version
+    if display_version is not None:
+        changed = changed or payload.get("earloopDisplayVersion") != display_version
+        payload["earloopDisplayVersion"] = display_version
+    if lockfile:
+        root_package = payload.get("packages", {}).get("")
+        if not isinstance(root_package, dict):
+            raise RuntimeError(f"В {path} отсутствует корневая запись packages['']")
+        changed = changed or root_package.get("version") != version
+        root_package["version"] = version
+    if changed:
+        path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return changed
+
+
+def sync_project_versions() -> None:
+    changed_paths = [
+        path
+        for path, lockfile, include_display_version in (
+            (UI_PACKAGE_JSON, False, True),
+            (UI_PACKAGE_LOCK, True, False),
+            (DESKTOP_PACKAGE_JSON, False, True),
+            (DESKTOP_PACKAGE_LOCK, True, False),
+        )
+        if sync_json_version(
+            path,
+            NPM_PROJECT_VERSION,
+            lockfile=lockfile,
+            display_version=PROJECT_VERSION if include_display_version else None,
+        )
+    ]
+    if changed_paths:
+        formatted_paths = ", ".join(str(path.relative_to(ROOT)) for path in changed_paths)
+        print(f"== synced npm version {NPM_PROJECT_VERSION} from {ENGINE_INIT.relative_to(ROOT)}: {formatted_paths} ==")
+    else:
+        print(f"== npm version already synced: {NPM_PROJECT_VERSION} ==")
+
+
+PROJECT_VERSION = read_project_version()
+NPM_PROJECT_VERSION = to_npm_semver(PROJECT_VERSION)
+RELEASE_BASENAME = f"EarLoop-{PROJECT_VERSION}-win-x64"
+FINAL_DIR = RELEASE_DIR / RELEASE_BASENAME
+FINAL_APP_DIR = FINAL_DIR / "EarLoop"
+FINAL_ZIP_BASE = RELEASE_DIR / RELEASE_BASENAME
+FINAL_ZIP_PATH = RELEASE_DIR / f"{RELEASE_BASENAME}.zip"
+LEGACY_FINAL_DIR = RELEASE_DIR / "EarLoop-TestBuild"
+LEGACY_FINAL_ZIP = RELEASE_DIR / "EarLoop-TestBuild.zip"
+PACKAGED_MAPPER_MODEL = Path(
+    "resources/backend/ml_domain_worker/_internal/earloop/resources/models/"
+    "model_b_contract_controllable_mlp.npz"
+)
 
 LEGACY_BUILD_VENV_DIR = ROOT / ".venv-build"
+
+
+def isolated_subprocess_env() -> dict[str, str]:
+    """Keep IDE/source-root paths from leaking packages across build venvs."""
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    return env
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,6 +162,7 @@ class BuildTarget:
     key: str
     label: str
     dist_name: str
+    file_description: str
     entrypoint: Path
     runtime_requirements: Path
     build_requirements: Path
@@ -66,6 +196,7 @@ ML_TARGET = BuildTarget(
     key="ml_domain_worker",
     label="ML/Domain Worker",
     dist_name="ml_domain_worker",
+    file_description="EarLoop ML Worker",
     entrypoint=ROOT / "run_ml_domain_worker.py",
     runtime_requirements=REQUIREMENTS_DIR / "ml-runtime.txt",
     build_requirements=REQUIREMENTS_DIR / "ml-build.txt",
@@ -79,6 +210,7 @@ AUDIO_TARGET = BuildTarget(
     key="audio_bridge_worker",
     label="Audio Bridge Worker",
     dist_name="audio_bridge_worker",
+    file_description="EarLoop Audio Worker",
     entrypoint=ROOT / "run_audio_bridge_worker.py",
     runtime_requirements=REQUIREMENTS_DIR / "audio-runtime.txt",
     build_requirements=REQUIREMENTS_DIR / "audio-build.txt",
@@ -90,50 +222,149 @@ AUDIO_TARGET = BuildTarget(
 
 BUILD_TARGETS = (ML_TARGET, AUDIO_TARGET)
 
-README_TEXT = r"""EarLoop — тестовый билд
+def resolve_earloop_icon() -> Path:
+    package = json.loads(DESKTOP_PACKAGE_JSON.read_text(encoding="utf-8"))
+    build_config = package.get("build", {})
 
-Спасибо, что согласились протестировать
-Это ранняя версия, сейчас важно проверить стабильность и собрать логи.
+    candidates: list[Path] = []
 
-Как запустить
-1. Распакуйте архив
-2. Обязательно установите VB-Cable из папки drivers/ (VBCABLE_Setup_x64.exe)
-3. После установки:
-    ПКМ по значку звука → Параметры звука
-    найдите CABLE Output (устройства ввода)
-    выставьте тот же sample rate / битрейт, что у вашего устройства вывода (наушники/колонки)
-4. Запустите EarLoop.exe
-5. Пройдите короткое обучение
-6. Создайте новый профиль и попробуйте добиться комфортного звука
-7. Отправить логи
+    if isinstance(build_config, dict):
+        win_config = build_config.get("win", {})
 
-Как отправить логи
-1. Нажмите Win + R Вставьте: 
+        if isinstance(win_config, dict):
+            win_icon = win_config.get("icon")
+            if isinstance(win_icon, str) and win_icon.strip():
+                candidates.append(DESKTOP_DIR / win_icon)
 
-%APPDATA%\EarLoop\engine-runtime
+        build_icon = build_config.get("icon")
+        if isinstance(build_icon, str) and build_icon.strip():
+            candidates.append(DESKTOP_DIR / build_icon)
 
-2. Откройте папку logs
-3. Отправьте все файлы мне в личные сообщения
+    candidates.extend([
+        DESKTOP_DIR / "build" / "icon.ico",
+        DESKTOP_DIR / "assets" / "icon.ico",
+        UI_DIR / "public" / "icon.ico",
+    ])
 
-Важно:
-- без установленного VB-Cable приложение будет работать некорректно
-- sample rate/битрейт у CABLE Output и конечного устройства вывода должны совпадать
+    for candidate in candidates:
+        candidate = candidate.resolve()
+        if candidate.is_file() and candidate.suffix.lower() == ".ico":
+            return candidate
 
-Это первый тестовый билд, буду очень рад получить дополнительный фидбек: 
+    raise FileNotFoundError(
+        "Не удалось найти EarLoop .ico для worker executables."
+    )
 
-По интерфейсу: что не понравилось, проблемы с не правильным расположением элементов, визуальные баги;
-По генерации подборок: чего на ваш взгляд не хватает, получилось ли у вас достичь результата;
-По работе аудио-движка: если не удалось вывести звук опишите проблему, присутствуют ли постоянные заикания при активном окне.
+def windows_version_tuple(version: str) -> tuple[int, int, int, int]:
+    numbers = [int(value) for value in re.findall(r"\d+", version)]
+    numbers = (numbers + [0, 0, 0, 0])[:4]
+    return tuple(numbers)
 
-Качество подбора сейчас на раннем уровне -> ваши логи и фидбек напрямую помогут улучшить модель
 
+def create_worker_version_file(target: BuildTarget) -> Path:
+    version_tuple = windows_version_tuple(PROJECT_VERSION)
+    version_file = target.pyinstaller_work_dir / "version-info.txt"
+
+    content = f"""# UTF-8
+VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={version_tuple},
+    prodvers={version_tuple},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable(
+        '040904B0',
+        [
+          StringStruct('FileDescription', '{target.file_description}'),
+          StringStruct('FileVersion', '{PROJECT_VERSION}'),
+          StringStruct('InternalName', '{target.dist_name}'),
+          StringStruct('OriginalFilename', '{target.dist_name}.exe'),
+          StringStruct('ProductName', 'EarLoop'),
+          StringStruct('ProductVersion', '{PROJECT_VERSION}')
+        ]
+      )
+    ]),
+    VarFileInfo([
+      VarStruct('Translation', [1033, 1200])
+    ])
+  ]
+)
 """
+
+    version_file.write_text(content, encoding="utf-8")
+    return version_file
+
+README_TEXT = f"""EarLoop {PROJECT_VERSION} — beta-сборка для Windows x64
+
+Перед запуском
+1. Полностью распакуйте ZIP-архив в отдельную папку.
+2. Установите VB-Cable из drivers\\VBCABLE_Setup_x64.exe, если он ещё не установлен.
+3. После установки драйвера перезагрузите Windows.
+4. Убедитесь, что sample rate CABLE Output совпадает с конечным устройством вывода.
+
+Запуск
+1. Запустите EarLoop.exe.
+2. Проверьте источник перехвата и устройство вывода на стартовом экране.
+3. Создайте новый профиль и пройдите A/B-сравнение.
+4. Сохраните понравившийся вариант под своим названием.
+
+Логи и сообщения об ошибках
+- В приложении: Настройки -> Диагностика -> Открыть папку с логами.
+- Вручную: %APPDATA%\\EarLoop\\engine-runtime\\logs
+- Issues: https://github.com/Parcart/EarLoop/issues
+- Telegram: https://t.me/EarloopAudio
+
+При сообщении об ошибке приложите:
+- версию EarLoop: {PROJECT_VERSION};
+- версию Windows;
+- модель аудиоустройства;
+- шаги воспроизведения;
+- файлы из папки logs.
+
+Важно
+- Это beta-версия: возможны ошибки и изменения формата профилей.
+- Не запускайте EarLoop.exe прямо из ZIP-архива.
+- Не удаляйте файлы из распакованной папки приложения.
+"""
+
+
+def validate_project_versions() -> None:
+    ui_version = read_json_version(UI_PACKAGE_JSON)
+    desktop_version = read_json_version(DESKTOP_PACKAGE_JSON)
+    ui_lock_version = read_json_version(UI_PACKAGE_LOCK)
+    desktop_lock_version = read_json_version(DESKTOP_PACKAGE_LOCK)
+    engine_version = read_project_version()
+    versions = {
+        "ui/package.json": ui_version,
+        "ui/package-lock.json": ui_lock_version,
+        "ui/desktop/package.json": desktop_version,
+        "ui/desktop/package-lock.json": desktop_lock_version,
+        "src/earloop/__init__.py": engine_version,
+    }
+    expected_versions = {
+        "ui/package.json": NPM_PROJECT_VERSION,
+        "ui/package-lock.json": NPM_PROJECT_VERSION,
+        "ui/desktop/package.json": NPM_PROJECT_VERSION,
+        "ui/desktop/package-lock.json": NPM_PROJECT_VERSION,
+        "src/earloop/__init__.py": PROJECT_VERSION,
+    }
+    if versions != expected_versions:
+        formatted = ", ".join(f"{name}={version!r}" for name, version in versions.items())
+        raise RuntimeError(f"Версии компонентов не совпадают: {formatted}")
+    print(f"== project version: display={PROJECT_VERSION} npm={NPM_PROJECT_VERSION} ==")
 
 
 def run(cmd: list[str], cwd: Path | None = None) -> None:
     pretty_cwd = str(cwd or ROOT)
     print(f"\n>>> [{pretty_cwd}] {' '.join(cmd)}")
-    result = subprocess.run(cmd, cwd=cwd or ROOT)
+    result = subprocess.run(cmd, cwd=cwd or ROOT, env=isolated_subprocess_env())
     if result.returncode != 0:
         raise SystemExit(result.returncode)
 
@@ -159,6 +390,7 @@ def find_running_processes_for_path(path: Path) -> list[tuple[int, str]]:
         text=True,
         encoding="utf-8",
         errors="ignore",
+        env=isolated_subprocess_env(),
     )
     if result.returncode != 0 or not result.stdout.strip():
         return []
@@ -168,6 +400,46 @@ def find_running_processes_for_path(path: Path) -> list[tuple[int, str]]:
     except Exception:
         return []
 
+    if isinstance(payload, dict):
+        payload = [payload]
+
+    processes: list[tuple[int, str]] = []
+    for item in payload:
+        try:
+            processes.append((int(item["ProcessId"]), str(item["Name"])))
+        except Exception:
+            continue
+    return processes
+
+
+def find_running_processes_in_directory(path: Path) -> list[tuple[int, str]]:
+    if sys.platform != "win32":
+        return []
+
+    escaped_root = f"{path.resolve()}\\".replace("'", "''")
+    command = (
+        "$ErrorActionPreference = 'SilentlyContinue'; "
+        f"$root = '{escaped_root}'; "
+        "Get-Process "
+        "| Where-Object { $_.Path -and $_.Path.StartsWith($root, [System.StringComparison]::OrdinalIgnoreCase) } "
+        "| Select-Object @{Name='ProcessId';Expression={$_.Id}}, @{Name='Name';Expression={$_.ProcessName}} "
+        "| ConvertTo-Json -Compress"
+    )
+    result = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", command],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        env=isolated_subprocess_env(),
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return []
+
+    try:
+        payload = json.loads(result.stdout)
+    except Exception:
+        return []
     if isinstance(payload, dict):
         payload = [payload]
 
@@ -192,9 +464,27 @@ def ensure_executable_is_not_running(path: Path) -> None:
     )
 
 
+def ensure_directory_is_not_in_use(path: Path) -> None:
+    if not path.exists():
+        return
+    processes = find_running_processes_in_directory(path)
+    if not processes:
+        return
+    process_list = ", ".join(f"{name} (PID {pid})" for pid, name in processes)
+    raise RuntimeError(
+        f"Папка сборки используется запущенными процессами: {path}\n"
+        f"Сейчас используют: {process_list}\n"
+        "В системном трее выберите EarLoop -> «Закрыть EarLoop полностью», "
+        "затем повторите сборку."
+    )
+
+
 def remove_path(path: Path) -> None:
     if path.is_dir():
-        shutil.rmtree(path, ignore_errors=True)
+        ensure_directory_is_not_in_use(path)
+        shutil.rmtree(path)
+        if path.exists():
+            raise RuntimeError(f"Не удалось полностью удалить старую папку сборки: {path}")
     elif path.exists():
         ensure_executable_is_not_running(path)
         path.unlink()
@@ -213,16 +503,13 @@ def copy_tree_contents(source: Path, destination: Path) -> None:
             shutil.copy2(item, target)
 
 
-def find_desktop_exe() -> Path:
-    candidates = sorted(DESKTOP_DIST_DIR.glob("*.exe"))
-    candidates = [p for p in candidates if p.is_file()]
-    if not candidates:
+def ensure_unpacked_desktop_exists() -> None:
+    desktop_exe = DESKTOP_UNPACKED_DIR / "EarLoop.exe"
+    if not DESKTOP_UNPACKED_DIR.is_dir() or not desktop_exe.is_file():
         raise FileNotFoundError(
-            f"Не найден desktop exe в {DESKTOP_DIST_DIR}. "
-            "Проверь electron-builder output."
+            f"Не найдена распакованная desktop-сборка: {desktop_exe}. "
+            "Проверь electron-builder --dir output."
         )
-    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return candidates[0]
 
 
 def read_python_version(python_executable: Path) -> str:
@@ -232,6 +519,7 @@ def read_python_version(python_executable: Path) -> str:
         text=True,
         encoding="utf-8",
         errors="ignore",
+        env=isolated_subprocess_env(),
     )
     if result.returncode != 0:
         raise RuntimeError(
@@ -263,6 +551,7 @@ def resolve_system_python_for_version(version: str) -> Path:
                 text=True,
                 encoding="utf-8",
                 errors="ignore",
+                env=isolated_subprocess_env(),
             )
             if result.returncode == 0 and result.stdout.strip():
                 return Path(result.stdout.strip())
@@ -352,21 +641,42 @@ def install_packaging_requirements(target: BuildTarget, build_python: Path) -> N
 def run_dependency_sanity_check(target: BuildTarget, build_python: Path) -> None:
     modules = ", ".join(repr(module) for module in target.sanity_modules)
     sanity_script = (
-        "import importlib, sys\n"
+        "import importlib, sys, traceback\n"
         f"required = [{modules}]\n"
         "missing = []\n"
         "for name in required:\n"
         "    try:\n"
         "        importlib.import_module(name)\n"
-        "    except Exception as exc:\n"
-        "        missing.append(f'{name}: {exc}')\n"
+        "    except Exception:\n"
+        "        missing.append(f'{name}:\\n{traceback.format_exc()}')\n"
         "if missing:\n"
-        "    raise SystemExit('Missing critical packaging deps: ' + '; '.join(missing))\n"
+        "    raise SystemExit('Missing critical packaging deps:\\n' + '\\n'.join(missing))\n"
         "print('Packaging deps OK')\n"
         "print('Packaging Python version:', sys.version.split()[0])\n"
     )
     print(f"== running {target.label} dependency sanity check ==")
-    run([str(build_python), "-c", sanity_script])
+    result = subprocess.run(
+        [str(build_python), "-c", sanity_script],
+        cwd=ROOT,
+        env=isolated_subprocess_env(),
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"{target.label} dependency sanity check failed")
+
+
+def repair_managed_build_venv(target: BuildTarget, build_python: Path) -> None:
+    if build_python != resolve_managed_build_python(target):
+        raise RuntimeError(
+            f"Cannot automatically repair interpreter supplied through "
+            f"{target.build_python_env_var}: {build_python}"
+        )
+
+    print(
+        f"== dependency import failed; recreating {target.label} packaging env once =="
+    )
+    remove_path(target.build_venv_dir)
+    ensure_build_venv(target, build_python)
+    install_packaging_requirements(target, build_python)
 
 
 def clean() -> None:
@@ -374,7 +684,11 @@ def clean() -> None:
     remove_path(BACKEND_DIST_DIR)
     remove_path(DESKTOP_DIST_DIR)
     remove_path(FINAL_DIR)
-    remove_path(FINAL_ZIP_BASE.with_suffix(".zip"))
+    remove_path(FINAL_ZIP_PATH)
+    if LEGACY_FINAL_DIR != FINAL_DIR:
+        remove_path(LEGACY_FINAL_DIR)
+    if LEGACY_FINAL_ZIP != FINAL_ZIP_PATH:
+        remove_path(LEGACY_FINAL_ZIP)
     remove_path(PYINSTALLER_BUILD_DIR)
     remove_path(DESKTOP_BACKEND_STAGING_DIR)
     remove_path(LEGACY_BUILD_VENV_DIR)
@@ -394,7 +708,14 @@ def build_worker_target(target: BuildTarget) -> None:
     build_python = resolve_build_python(target)
     ensure_build_venv(target, build_python)
     install_packaging_requirements(target, build_python)
-    run_dependency_sanity_check(target, build_python)
+    try:
+        run_dependency_sanity_check(target, build_python)
+    except RuntimeError:
+        repair_managed_build_venv(target, build_python)
+        run_dependency_sanity_check(target, build_python)
+
+    icon_path = resolve_earloop_icon()
+    version_file = create_worker_version_file(target)
 
     pyinstaller_cmd = [
         str(build_python),
@@ -412,6 +733,10 @@ def build_worker_target(target: BuildTarget) -> None:
         str(ROOT / "src"),
         "--name",
         target.dist_name,
+        "--icon",
+        str(icon_path),
+        "--version-file",
+        str(version_file),
     ]
     if target is ML_TARGET:
         pyinstaller_cmd.extend([
@@ -465,30 +790,83 @@ def build_desktop() -> None:
 
 def create_final_package() -> Path:
     print("== Creating final tester package ==")
+
     ensure_dir(RELEASE_DIR)
     ensure_dir(FINAL_DIR)
-    ensure_dir(FINAL_DIR / "data")
-    ensure_dir(FINAL_DIR / "logs")
-    ensure_dir(FINAL_DIR / "drivers")
+    ensure_dir(FINAL_APP_DIR)
 
-    desktop_exe = find_desktop_exe()
-    shutil.copy2(desktop_exe, FINAL_DIR / "EarLoop.exe")
-    copy_tree_contents(DRIVER_DIST_DIR, FINAL_DIR / "drivers")
+    ensure_dir(FINAL_APP_DIR / "data")
+    ensure_dir(FINAL_APP_DIR / "logs")
+    ensure_dir(FINAL_APP_DIR / "drivers")
 
-    readme_path = FINAL_DIR / "README.txt"
+    ensure_unpacked_desktop_exists()
+
+    copy_tree_contents(DESKTOP_UNPACKED_DIR, FINAL_APP_DIR)
+    copy_tree_contents(DRIVER_DIST_DIR, FINAL_APP_DIR / "drivers")
+
+    if not (FINAL_APP_DIR / "EarLoop.exe").is_file():
+        raise FileNotFoundError(
+            f"Не найден запускаемый файл в итоговой папке: "
+            f"{FINAL_APP_DIR / 'EarLoop.exe'}"
+        )
+
+    if not (FINAL_APP_DIR / PACKAGED_MAPPER_MODEL).is_file():
+        raise FileNotFoundError(
+            f"Production mapper model отсутствует в итоговой сборке: "
+            f"{FINAL_APP_DIR / PACKAGED_MAPPER_MODEL}"
+        )
+
+    readme_path = FINAL_APP_DIR / "README.txt"
     readme_path.write_text(README_TEXT, encoding="utf-8")
 
     archive_path = shutil.make_archive(
         str(FINAL_ZIP_BASE),
         "zip",
-        root_dir=FINAL_DIR.parent,
+        root_dir=RELEASE_DIR,
         base_dir=FINAL_DIR.name,
     )
+
+    if Path(archive_path) != FINAL_ZIP_PATH:
+        raise RuntimeError(
+            f"Неожиданное имя итогового ZIP: {archive_path}; "
+            f"ожидалось {FINAL_ZIP_PATH}"
+        )
+
+    with zipfile.ZipFile(archive_path) as archive:
+        names = {
+            name.replace("\\", "/")
+            for name in archive.namelist()
+        }
+
+        archive_app_root = (
+            f"{FINAL_DIR.name}/EarLoop"
+        )
+
+        expected_exe = f"{archive_app_root}/EarLoop.exe"
+        expected_model = (
+            f"{archive_app_root}/{PACKAGED_MAPPER_MODEL.as_posix()}"
+        )
+
+        if expected_exe not in names:
+            raise RuntimeError(
+                f"EarLoop.exe отсутствует в ZIP: ожидался {expected_exe}"
+            )
+
+        if expected_model not in names:
+            raise RuntimeError(
+                "Production mapper model не попал в итоговый ZIP"
+            )
+
     return Path(archive_path)
 
 
 def main() -> None:
+    sync_project_versions()
+    if "--sync-version-only" in sys.argv[1:]:
+        validate_project_versions()
+        return
     print(f"Project root: {ROOT}")
+    validate_project_versions()
     print(f"Requirements dir: {REQUIREMENTS_DIR}")
     for target in BUILD_TARGETS:
         print(
@@ -509,7 +887,7 @@ def main() -> None:
         print(f"{target.label} bundle: {target.bundle_dir}")
         print(f"{target.label} exe:    {target.exe_path}")
         print(f"{target.label} staged: {target.desktop_stage_exe}")
-    print(f"Desktop dist: {DESKTOP_DIST_DIR}")
+    print(f"Desktop unpacked: {DESKTOP_UNPACKED_DIR}")
     print(f"Final folder: {FINAL_DIR}")
     print(f"Final zip:    {archive_path}")
 

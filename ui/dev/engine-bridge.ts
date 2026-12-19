@@ -67,6 +67,7 @@ class PythonProcessManager {
   private stderrReader: Interface | null = null;
   private pending = new Map<string, PendingRequest>();
   private startPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
 
   constructor(repoRoot: string) {
     this.repoRoot = repoRoot;
@@ -85,6 +86,7 @@ class PythonProcessManager {
         env: {
           ...process.env,
           PYTHONPATH: joinPythonPath(this.repoRoot),
+          EARLOOP_PARENT_PID: String(process.pid),
         },
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -108,18 +110,45 @@ class PythonProcessManager {
   }
 
   async restart(): Promise<void> {
-    this.stop();
+    await this.stop();
     await this.ensureStarted();
   }
 
-  stop(): void {
+  async stop(): Promise<void> {
+    if (this.stopPromise) return this.stopPromise;
     const child = this.process;
+    if (!child) return;
     this.rejectAllPending(new Error("Python engine bridge stopped"));
-    this.cleanupReaders();
-    this.process = null;
-    if (child && child.exitCode === null && !child.killed) {
-      child.kill();
-    }
+    this.stopPromise = (async () => {
+      if (child.exitCode === null && !child.killed) {
+        try {
+          child.stdin.end();
+        } catch {}
+        await this.waitForExit(child, 2500);
+      }
+      if (child.exitCode === null && !child.killed) {
+        try {
+          child.kill();
+        } catch {}
+        await this.waitForExit(child, 1000);
+      }
+      this.cleanupReaders();
+      if (this.process === child) this.process = null;
+    })().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  private waitForExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<void> {
+    if (child.exitCode !== null) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(resolve, timeoutMs);
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
   }
 
   async send(command: string, payload: Record<string, unknown> = {}, requestId: string = randomUUID()): Promise<PythonResponse> {
@@ -222,6 +251,11 @@ class PythonProcessManager {
 
 export function earloopEngineBridgePlugin(): Plugin {
   let manager: PythonProcessManager | null = null;
+  let removeSignalHandlers: (() => void) | null = null;
+
+  const stopManager = async () => {
+    await manager?.stop();
+  };
 
   return {
     name: "earloop-engine-bridge",
@@ -230,8 +264,23 @@ export function earloopEngineBridgePlugin(): Plugin {
       const repoRoot = path.resolve(server.config.root, "..");
       manager = new PythonProcessManager(repoRoot);
 
+      const handleSigint = () => {
+        void stopManager().finally(() => process.exit(130));
+      };
+      const handleSigterm = () => {
+        void stopManager().finally(() => process.exit(143));
+      };
+      process.once("SIGINT", handleSigint);
+      process.once("SIGTERM", handleSigterm);
+      removeSignalHandlers = () => {
+        process.off("SIGINT", handleSigint);
+        process.off("SIGTERM", handleSigterm);
+      };
+
       server.httpServer?.once("close", () => {
-        manager?.stop();
+        removeSignalHandlers?.();
+        removeSignalHandlers = null;
+        void stopManager();
       });
 
       server.middlewares.use("/__engine/health", async (_req, res) => {
@@ -298,6 +347,11 @@ export function earloopEngineBridgePlugin(): Plugin {
           });
         }
       });
+    },
+    async closeBundle() {
+      removeSignalHandlers?.();
+      removeSignalHandlers = null;
+      await stopManager();
     },
   };
 }

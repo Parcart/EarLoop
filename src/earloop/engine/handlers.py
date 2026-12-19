@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from earloop.utils.logging_utils import setup_logger
@@ -19,6 +19,8 @@ class EngineCommandRouter:
     domain_client: DomainWorkerClient
     audio_runtime: AudioRuntimeController
     logger = setup_logger("earloop.engine-router")
+    _profile_update_revisions: dict[str, int] = field(default_factory=dict, init=False)
+    _session_preview_revisions: dict[str, int] = field(default_factory=dict, init=False)
 
     def _resolve_audio_device_labels(self, capture_device_id: str | None, output_device_id: str | None) -> dict[str, str | None]:
         try:
@@ -79,7 +81,7 @@ class EngineCommandRouter:
             False,
         )
 
-    def _sync_runtime_profile(self) -> None:
+    def _sync_runtime_profile(self, *, reason: str) -> None:
         config = EngineConfig.from_dict(self.domain_client.request("get_engine_config", {}))
         profiles_payload = self.domain_client.request("list_profiles", {})
         active_profile = next(
@@ -90,7 +92,12 @@ class EngineCommandRouter:
             ),
             None,
         )
-        self.audio_runtime.set_processing_enabled(config.processing_enabled, active_profile, config)
+        self.audio_runtime.set_processing_enabled(
+            config.processing_enabled,
+            active_profile,
+            config,
+            reason=reason,
+        )
 
     def dispatch(self, request: EngineRequest):
         handler = self._handlers().get(request.command)
@@ -122,13 +129,17 @@ class EngineCommandRouter:
             "get_main_state": self.handle_get_main_state,
             "get_engine_status": self.handle_get_engine_status,
             "list_audio_devices": self.handle_list_audio_devices,
+            "get_default_render_endpoint": self.handle_get_default_render_endpoint,
             "list_profiles": self.handle_list_profiles,
+            "prepare_historical_result": self.handle_prepare_historical_result,
+            "prepare_session_previews": self.handle_prepare_session_previews,
             "preview_session_target": self.handle_preview_session_target,
             "set_active_profile": self.handle_set_active_profile,
             "set_processing_enabled": self.handle_set_processing_enabled,
             "save_profile": self.handle_save_profile,
             "save_profile_from_session": self.handle_save_profile_from_session,
             "update_profile": self.handle_update_profile,
+            "map_profile_params": self.handle_map_profile_params,
             "delete_profile": self.handle_delete_profile,
             "get_engine_config": self.handle_get_engine_config,
             "update_engine_config": self.handle_update_engine_config,
@@ -136,11 +147,11 @@ class EngineCommandRouter:
             "create_session": self.handle_create_session,
             "start_session": self.handle_start_session,
             "generate_next_pair": self.handle_generate_next_pair,
+            "continue_session": self.handle_continue_session,
         }
 
     def handle_get_main_state(self, payload: dict[str, Any]) -> dict[str, Any]:
         del payload
-        self._sync_runtime_profile()
         state = dict(self.domain_client.request("get_main_state", {}))
         state["audioStatus"] = self.audio_runtime.get_status().to_dict()
         state["runtimeProfileStatus"] = self.audio_runtime.get_runtime_profile_status().to_dict()
@@ -149,7 +160,6 @@ class EngineCommandRouter:
 
     def handle_get_engine_status(self, payload: dict[str, Any]) -> dict[str, Any]:
         del payload
-        self._sync_runtime_profile()
         status = dict(self.domain_client.request("get_engine_status", {}))
         status["audioStatus"] = self.audio_runtime.get_status().to_dict()
         status["runtimeProfileStatus"] = self.audio_runtime.get_runtime_profile_status().to_dict()
@@ -160,6 +170,10 @@ class EngineCommandRouter:
         del payload
         return self.audio_runtime.list_audio_devices().to_dict()
 
+    def handle_get_default_render_endpoint(self, payload: dict[str, Any]) -> dict[str, Any]:
+        del payload
+        return self.audio_runtime.get_default_render_endpoint()
+
     def handle_list_profiles(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         del payload
         return self.domain_client.request("list_profiles", {})
@@ -167,14 +181,23 @@ class EngineCommandRouter:
     def handle_preview_session_target(self, payload: dict[str, Any]) -> dict[str, Any]:
         session_id = str(payload["sessionId"])
         target = str(payload["target"])
+        revision = self._session_preview_revisions.get(session_id, 0) + 1
+        self._session_preview_revisions[session_id] = revision
         self.logger.info("preview_session_target requested: session_id=%s target=%s", session_id, target)
-        preview_target = self.domain_client.request(
-            "resolve_session_preview_target",
-            {
-                "sessionId": session_id,
-                "target": target,
-            },
+        preview_payload: dict[str, Any] = {"sessionId": session_id, "target": target}
+        if payload.get("iteration") is not None:
+            preview_payload["iteration"] = payload["iteration"]
+        if payload.get("pairVersion") is not None:
+            preview_payload["pairVersion"] = payload["pairVersion"]
+        preview_target = self.domain_client.request("resolve_session_preview_target", preview_payload)
+        config = EngineConfig.from_dict(self.domain_client.request("get_engine_config", {}))
+        fitted = self.audio_runtime.fit_profile_curve(
+            frequencies=[float(value) for value in preview_target.get("frequencies", [])],
+            eq_db=[float(value) for value in preview_target.get("eqDb", [])],
+            config=config,
         )
+        if self._session_preview_revisions.get(session_id) != revision:
+            return self.audio_runtime.get_session_preview_status().to_dict()
         params = PerceptualParams.from_dict(preview_target["params"])
         label = str(preview_target["label"])
         result = self.audio_runtime.apply_session_preview(
@@ -182,7 +205,11 @@ class EngineCommandRouter:
             target=target,
             params=params,
             label=label,
-            config=EngineConfig.from_dict(self.domain_client.request("get_engine_config", {})),
+            config=config,
+            frequencies=[float(value) for value in preview_target.get("frequencies", [])],
+            eq_db=[float(value) for value in preview_target.get("eqDb", [])],
+            preamp_db=float(fitted["autoPreampDb"]),
+            curve_source=str(preview_target.get("curveSource")) if preview_target.get("curveSource") else None,
         ).to_dict()
         self.logger.info(
             "preview_session_target result: session_id=%s target=%s apply_status=%s applied_to_audio=%s last_error=%s",
@@ -194,10 +221,81 @@ class EngineCommandRouter:
         )
         return result
 
+    def handle_prepare_historical_result(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(payload["sessionId"])
+        iteration = int(payload["iteration"])
+        pair_version = int(payload["pairVersion"])
+        target = str(payload["target"])
+        if target not in {"base", "A", "B"}:
+            raise ValueError(f"Invalid historical result target: {target}")
+        resolved = self.domain_client.request("resolve_session_preview_target", {
+            "sessionId": session_id,
+            "iteration": iteration,
+            "pairVersion": pair_version,
+            "target": target,
+        })
+        return {
+            **resolved,
+            "sessionId": session_id,
+            "iteration": int(resolved["iteration"]),
+            "pairVersion": int(resolved["pairVersion"]),
+            "target": target,
+        }
+
+    def handle_prepare_session_previews(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session_id = str(payload["sessionId"])
+        iteration = int(payload["iteration"])
+        pair_version = int(payload["pairVersion"])
+        targets = payload.get("targets", ["A", "B"])
+        if not isinstance(targets, list) or not targets or any(target not in {"A", "B"} for target in targets):
+            raise ValueError("prepare_session_previews targets must contain only A and B")
+
+        config = EngineConfig.from_dict(self.domain_client.request("get_engine_config", {}))
+        prepared_targets: list[str] = []
+        errors: list[dict[str, str]] = []
+        for target in targets:
+            try:
+                resolved = self.domain_client.request("resolve_session_preview_target", {
+                    "sessionId": session_id,
+                    "iteration": iteration,
+                    "pairVersion": pair_version,
+                    "target": target,
+                })
+                resolved_session_id = str(resolved.get("sessionId", session_id))
+                if (
+                    resolved_session_id != session_id
+                    or int(resolved["iteration"]) != iteration
+                    or int(resolved["pairVersion"]) != pair_version
+                ):
+                    raise ValueError(f"Resolved stale preview target {target}")
+                self.audio_runtime.fit_profile_curve(
+                    frequencies=[float(value) for value in resolved.get("frequencies", [])],
+                    eq_db=[float(value) for value in resolved.get("eqDb", [])],
+                    config=config,
+                )
+                prepared_targets.append(target)
+            except Exception as exc:
+                self.logger.exception(
+                    "prepare_session_previews target failed: session_id=%s iteration=%s pair_version=%s target=%s",
+                    session_id,
+                    iteration,
+                    pair_version,
+                    target,
+                )
+                errors.append({"target": str(target), "error": str(exc)})
+
+        return {
+            "sessionId": session_id,
+            "iteration": iteration,
+            "pairVersion": pair_version,
+            "preparedTargets": prepared_targets,
+            "errors": errors,
+        }
+
     def handle_set_active_profile(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.logger.info("set_active_profile requested: profile_id=%s", payload["profileId"])
         state = dict(self.domain_client.request("set_active_profile", payload))
-        self._sync_runtime_profile()
+        self._sync_runtime_profile(reason="set_active_profile")
         state["audioStatus"] = self.audio_runtime.get_status().to_dict()
         state["runtimeProfileStatus"] = self.audio_runtime.get_runtime_profile_status().to_dict()
         state["domainWorkerStatus"] = self.domain_client.get_status()
@@ -206,7 +304,7 @@ class EngineCommandRouter:
     def handle_set_processing_enabled(self, payload: dict[str, Any]) -> dict[str, Any]:
         self.logger.info("set_processing_enabled requested: enabled=%s", payload["enabled"])
         state = dict(self.domain_client.request("set_processing_enabled", payload))
-        self._sync_runtime_profile()
+        self._sync_runtime_profile(reason="set_processing_enabled")
         state["audioStatus"] = self.audio_runtime.get_status().to_dict()
         state["runtimeProfileStatus"] = self.audio_runtime.get_runtime_profile_status().to_dict()
         state["domainWorkerStatus"] = self.domain_client.get_status()
@@ -214,22 +312,79 @@ class EngineCommandRouter:
 
     def handle_save_profile(self, payload: dict[str, Any]) -> dict[str, Any]:
         result = self.domain_client.request("save_profile", payload)
-        self._sync_runtime_profile()
+        self._sync_runtime_profile(reason="save_profile")
         return result
 
     def handle_save_profile_from_session(self, payload: dict[str, Any]) -> dict[str, Any]:
-        result = self.domain_client.request("save_profile_from_session", payload)
-        self._sync_runtime_profile()
+        save_payload = dict(payload)
+        if payload.get("sessionId"):
+            preview_payload: dict[str, Any] = {
+                "sessionId": payload["sessionId"],
+                "target": payload.get("sourceTarget", payload.get("finalChoice", "base")),
+            }
+            if payload.get("sourceIteration") is not None:
+                preview_payload["iteration"] = payload["sourceIteration"]
+            if payload.get("sourcePairVersion") is not None:
+                preview_payload["pairVersion"] = payload["sourcePairVersion"]
+            resolved = self.domain_client.request("resolve_session_preview_target", preview_payload)
+            config = EngineConfig.from_dict(self.domain_client.request("get_engine_config", {}))
+            fitted = self.audio_runtime.fit_profile_curve(
+                frequencies=[float(value) for value in resolved.get("frequencies", [])],
+                eq_db=[float(value) for value in resolved.get("eqDb", [])],
+                config=config,
+            )
+            save_payload.update({"preampDb": fitted["autoPreampDb"], "preampAutoLocked": False})
+        result = self.domain_client.request("save_profile_from_session", save_payload)
+        self._sync_runtime_profile(reason="save_profile_from_session")
         return result
 
     def handle_update_profile(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
-        result = self.domain_client.request("update_profile", payload)
-        self._sync_runtime_profile()
+        profile_id = str(payload["profileId"])
+        revision = self._profile_update_revisions.get(profile_id, 0) + 1
+        self._profile_update_revisions[profile_id] = revision
+        update_kind = str(payload.get("updateKind", "legacy"))
+        update_payload = dict(payload)
+        update_payload["revision"] = revision
+        if update_kind == "perceptual":
+            mapped = self.domain_client.request("map_profile_params", {"zContract": payload.get("zContract")})
+            if self._profile_update_revisions.get(profile_id) != revision:
+                return self.domain_client.request("list_profiles", {})
+            config = EngineConfig.from_dict(self.domain_client.request("get_engine_config", {}))
+            if config.active_profile_id != profile_id:
+                return self.domain_client.request("list_profiles", {})
+            fitted = self.audio_runtime.fit_profile_curve(
+                frequencies=mapped["frequencies"],
+                eq_db=mapped["eqDb"],
+                config=config,
+            )
+            if self._profile_update_revisions.get(profile_id) != revision:
+                return self.domain_client.request("list_profiles", {})
+            keep_preamp = bool(payload.get("preampAutoLocked") or payload.get("preservePreamp"))
+            update_payload.update({
+                "updateKind": "exact",
+                "expectedActiveProfileId": profile_id,
+                "params": mapped["params"],
+                "zContract": mapped["zContract"],
+                "frequencies": mapped["frequencies"],
+                "eqDb": mapped["eqDb"],
+                "preampDb": payload.get("preampDb") if keep_preamp else fitted["autoPreampDb"],
+            })
+            latest_config = EngineConfig.from_dict(self.domain_client.request("get_engine_config", {}))
+            if self._profile_update_revisions.get(profile_id) != revision or latest_config.active_profile_id != profile_id:
+                return self.domain_client.request("list_profiles", {})
+        result = self.domain_client.request("update_profile", update_payload)
+        if self._profile_update_revisions.get(profile_id) != revision:
+            return self.domain_client.request("list_profiles", {})
+        if payload.get("syncRuntime", True) and update_kind not in {"rename", "lock"}:
+            self._sync_runtime_profile(reason=f"update_profile:{update_kind}")
         return result
+
+    def handle_map_profile_params(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.domain_client.request("map_profile_params", payload)
 
     def handle_delete_profile(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
         result = self.domain_client.request("delete_profile", payload)
-        self._sync_runtime_profile()
+        self._sync_runtime_profile(reason="delete_profile")
         return result
 
     def handle_get_engine_config(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -239,7 +394,7 @@ class EngineCommandRouter:
     def handle_update_engine_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         config = EngineConfig.from_dict(self.domain_client.request("update_engine_config", payload))
         status = self.audio_runtime.apply_engine_config(config)
-        self._sync_runtime_profile()
+        self._sync_runtime_profile(reason="update_engine_config")
         self._log_update_engine_config_result(status)
         return config.to_dict()
 
@@ -255,3 +410,6 @@ class EngineCommandRouter:
 
     def handle_generate_next_pair(self, payload: dict[str, Any]) -> dict[str, Any]:
         return self.domain_client.request("generate_next_pair", payload)
+
+    def handle_continue_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.domain_client.request("continue_session", payload)

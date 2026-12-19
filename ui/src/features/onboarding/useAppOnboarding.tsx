@@ -48,12 +48,16 @@ export function useAppOnboarding({ enabled, onComplete }: UseAppOnboardingOption
   const targetNodesRef = useRef<Partial<Record<OnboardingTargetId, HTMLElement | null>>>({});
 
   useEffect(() => {
-    setActive(enabled);
-    if (enabled) {
-      setCurrentIndex(0);
+    if (!enabled) {
+      setActive(false);
       setCurrentStepCompleted(false);
       setActiveTargetId(null);
+      return;
     }
+    setActive(true);
+    setCurrentIndex(0);
+    setCurrentStepCompleted(false);
+    setActiveTargetId(null);
   }, [enabled]);
 
   const currentStep = active ? appOnboardingSteps[currentIndex] ?? null : null;
@@ -149,19 +153,45 @@ export function useAppOnboarding({ enabled, onComplete }: UseAppOnboardingOption
   }, [activeTargetId, currentStep?.id, currentStep?.targetId, currentIndex, targetRegistryVersion]);
 
   useEffect(() => {
-    if (!currentStep?.targetId || !currentStep.autoScroll) return;
+    if (!currentStep?.targetId) return;
     const node = targetNodesRef.current[currentStep.targetId];
     if (!node) return;
-    node.scrollIntoView({
-      behavior: "smooth",
-      block: currentStep.autoScroll === "smooth-center"
-        ? "center"
-        : currentStep.autoScroll === "smooth-end"
-          ? "end"
-          : "start",
-      inline: "nearest",
+    let settleTimer: number | null = null;
+    const frame = window.requestAnimationFrame(() => {
+      const rect = node.getBoundingClientRect();
+      const isInViewport = rect.top >= 0
+        && rect.left >= 0
+        && rect.bottom <= window.innerHeight
+        && rect.right <= window.innerWidth;
+
+      if (isInViewport) {
+        setCurrentTargetRect(toRect(node));
+        return;
+      }
+
+      node.scrollIntoView({
+        behavior: "smooth",
+        block: currentStep.autoScroll === "smooth-center"
+          ? "center"
+          : currentStep.autoScroll === "smooth-end"
+            ? "end"
+            : currentStep.autoScroll === "smooth-start"
+              ? "start"
+              : "center",
+        inline: "nearest",
+      });
+
+      settleTimer = window.setTimeout(() => {
+        if (targetNodesRef.current[currentStep.targetId!] === node) {
+          setCurrentTargetRect(toRect(node));
+        }
+      }, 500);
     });
-  }, [currentStep?.autoScroll, currentStep?.id, currentStep?.targetId]);
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+    };
+  }, [currentStep?.autoScroll, currentStep?.id, currentStep?.targetId, targetRegistryVersion]);
 
   useEffect(() => {
     if (currentStep?.id !== "session-base-profile") return;

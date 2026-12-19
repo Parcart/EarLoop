@@ -1,5 +1,6 @@
 # Python
 .venv/
+.venv-build-*/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -61,3 +62,17 @@ datasets/
 dist/
 release/
 build/
+
+# Local packages, PyInstaller output and generated startup copies
+*.zip
+/run_server.spec
+/ui/desktop/backend/
+/ui/desktop/startup/
+/ui/public/startup/
+
+# Runtime state and local experiments
+runtime_data/
+/artifacts/
+/notebooks/artifacts/
+/research/**/test.wav
+/research/socialfx/eq_df.csv

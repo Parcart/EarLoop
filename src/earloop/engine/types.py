@@ -8,6 +8,7 @@ CommandName = Literal[
     "get_main_state",
     "get_engine_status",
     "list_audio_devices",
+    "get_default_render_endpoint",
     "list_profiles",
     "get_audio_bridge_health",
     "get_audio_status",
@@ -15,15 +16,19 @@ CommandName = Literal[
     "get_session_preview_status",
     "get_domain_worker_health",
     "apply_engine_config",
+    "fit_profile_curve",
     "sync_runtime_profile",
     "apply_session_preview",
     "resolve_session_preview_target",
+    "prepare_historical_result",
+    "prepare_session_previews",
     "preview_session_target",
     "set_active_profile",
     "set_processing_enabled",
     "save_profile",
     "save_profile_from_session",
     "update_profile",
+    "map_profile_params",
     "delete_profile",
     "get_engine_config",
     "update_engine_config",
@@ -31,6 +36,7 @@ CommandName = Literal[
     "create_session",
     "start_session",
     "generate_next_pair",
+    "continue_session",
     "shutdown_audio_bridge",
     "shutdown_domain_worker",
 ]
@@ -79,7 +85,7 @@ class PipelineConfig:
     generator_id: str | None = None
     strategy_id: str | None = None
 
-    def to_dict(self) -> dict[str, str]:
+    def to_dict(self) -> dict[str, Any]:
         data = {
             "modelId": self.model_id,
             "eqId": self.eq_id,
@@ -108,14 +114,30 @@ class SavedProfile:
     name: str
     params: PerceptualParams
     pipeline_config: PipelineConfig
+    frequencies: list[float] = field(default_factory=list)
+    eq_db: list[float] = field(default_factory=list)
+    preamp_db: float = 0.0
+    preamp_auto_locked: bool = False
+    z_contract: list[float] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload = {
             "id": self.profile_id,
             "name": self.name,
             "params": self.params.to_dict(),
             "pipelineConfig": self.pipeline_config.to_dict(),
+            "preampDb": float(self.preamp_db),
+            "preampAutoLocked": bool(self.preamp_auto_locked),
         }
+        if self.frequencies and self.eq_db:
+            payload["frequencies"] = [float(value) for value in self.frequencies]
+            payload["eqDb"] = [float(value) for value in self.eq_db]
+        if self.z_contract:
+            payload["zContract"] = [float(value) for value in self.z_contract]
+        if self.metadata:
+            payload["metadata"] = dict(self.metadata)
+        return payload
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "SavedProfile":
@@ -124,6 +146,16 @@ class SavedProfile:
             name=str(payload["name"]),
             params=PerceptualParams.from_dict(payload["params"]),
             pipeline_config=PipelineConfig.from_dict(payload["pipelineConfig"]),
+            frequencies=[float(value) for value in payload.get("frequencies", [])],
+            eq_db=[float(value) for value in payload.get("eqDb", payload.get("eq_db", []))],
+            preamp_db=float(payload.get("preampDb", payload.get("preamp_db", 0.0))),
+            preamp_auto_locked=bool(payload.get("preampAutoLocked", payload.get("preamp_auto_locked", False))),
+            z_contract=[float(value) for value in payload.get("zContract", payload.get("z_contract", []))],
+            metadata=dict(payload.get("metadata", {
+                key: payload[key]
+                for key in ("createdFrom", "completionReason", "completedSteps", "sessionId")
+                if key in payload
+            })),
         )
 
 
@@ -163,6 +195,10 @@ class EngineAudioConfig:
     output_device_id: str
     sample_rate: str
     channels: str
+    capture_device_name: str | None = None
+    capture_device_hostapi: str | None = None
+    output_device_name: str | None = None
+    output_device_hostapi: str | None = None
 
     @property
     def input_device_id(self) -> str:
@@ -176,16 +212,24 @@ class EngineAudioConfig:
             "outputDeviceId": self.output_device_id,
             "sampleRate": self.sample_rate,
             "channels": self.channels,
+            "captureDeviceName": self.capture_device_name,
+            "captureDeviceHostapi": self.capture_device_hostapi,
+            "outputDeviceName": self.output_device_name,
+            "outputDeviceHostapi": self.output_device_hostapi,
         }
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> "EngineAudioConfig":
         return cls(
             capture_source_type=str(payload.get("captureSourceType", "input")),
-            capture_device_id=str(payload.get("captureDeviceId", payload["inputDeviceId"])),
+            capture_device_id=str(payload.get("captureDeviceId") or payload.get("inputDeviceId") or ""),
             output_device_id=str(payload["outputDeviceId"]),
             sample_rate=str(payload["sampleRate"]),
             channels=str(payload["channels"]),
+            capture_device_name=str(payload["captureDeviceName"]) if payload.get("captureDeviceName") else None,
+            capture_device_hostapi=str(payload["captureDeviceHostapi"]) if payload.get("captureDeviceHostapi") else None,
+            output_device_name=str(payload["outputDeviceName"]) if payload.get("outputDeviceName") else None,
+            output_device_hostapi=str(payload["outputDeviceHostapi"]) if payload.get("outputDeviceHostapi") else None,
         )
 
 
@@ -204,6 +248,7 @@ class AudioDeviceInfo:
     supports_loopback: bool | None = None
     loopback_input_device_id: str | None = None
     loopback_endpoint_id: str | None = None
+    endpoint_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -220,6 +265,7 @@ class AudioDeviceInfo:
             "supportsLoopback": self.supports_loopback,
             "loopbackInputDeviceId": self.loopback_input_device_id,
             "loopbackEndpointId": self.loopback_endpoint_id,
+            "endpointId": self.endpoint_id,
         }
 
 
@@ -420,6 +466,8 @@ class SessionSnapshot:
     pair_version: int
     pair_a: PairData
     pair_b: PairData
+    session_base_frequencies: list[float] = field(default_factory=list)
+    session_base_eq_db: list[float] = field(default_factory=list)
     last_feedback: str = "none"
     last_selected_target: ListeningTarget = "base"
     soft_stop_triggered: bool = False
@@ -427,9 +475,21 @@ class SessionSnapshot:
     ready_step: int | None = None
     feedback_count: int = 0
     steps_count: int = 0
+    completed_steps: int = 0
+    is_stable: bool = False
+    stability_reason: str | None = None
+    stability_prompt_pending: bool = False
+    first_stability_detected_at_step: int | None = None
+    last_stability_detected_at_step: int | None = None
+    last_stability_prompted_at_step: int | None = None
+    last_stability_decision: str | None = None
+    next_stability_prompt_eligible_at_step: int | None = None
+    finalized: bool = False
+    completion_reason: str | None = None
     mapper_version: str | None = None
     strategy: str | None = None
     pair_source: str | None = None
+    iteration_history: list[dict[str, Any]] = field(default_factory=list)
     debug: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -447,15 +507,29 @@ class SessionSnapshot:
             "lastSelectedTarget": self.last_selected_target,
             "pairA": self.pair_a.to_dict(),
             "pairB": self.pair_b.to_dict(),
+            "sessionBaseFrequencies": [float(value) for value in self.session_base_frequencies],
+            "sessionBaseEqDb": [float(value) for value in self.session_base_eq_db],
             "softStop": self.soft_stop_triggered,
             "softStopTriggered": self.soft_stop_triggered,
             "readyMarkerSet": self.ready_marker_set,
             "readyStep": self.ready_step,
             "feedbackCount": self.feedback_count,
             "stepsCount": self.steps_count,
+            "completedSteps": self.completed_steps,
+            "isStable": self.is_stable,
+            "stabilityReason": self.stability_reason,
+            "stabilityPromptPending": self.stability_prompt_pending,
+            "firstStabilityDetectedAtStep": self.first_stability_detected_at_step,
+            "lastStabilityDetectedAtStep": self.last_stability_detected_at_step,
+            "lastStabilityPromptedAtStep": self.last_stability_prompted_at_step,
+            "lastStabilityDecision": self.last_stability_decision,
+            "nextStabilityPromptEligibleAtStep": self.next_stability_prompt_eligible_at_step,
+            "finalized": self.finalized,
+            "completionReason": self.completion_reason,
             "mapperVersion": self.mapper_version,
             "strategy": self.strategy,
             "pairSource": self.pair_source,
+            "iterationHistory": self.iteration_history,
             "debug": dict(self.debug),
         }
 

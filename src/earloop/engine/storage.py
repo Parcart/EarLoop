@@ -15,6 +15,7 @@ from earloop.ml.preference.linear import LinearPreferenceModel
 from earloop.ml.types import PerceptualPair, PerceptualProfile, PreferenceChoice
 from earloop.utils.logging_utils import setup_logger
 
+from .builtin_profiles import BUILTIN_PROFILE_IDS, LEGACY_BUILTIN_PROFILE_IDS, builtin_profiles
 from .persistence import (
     append_event_log_entry,
     describe_runtime_paths,
@@ -104,26 +105,28 @@ def _default_pipeline_config() -> PipelineConfig:
 
 
 def _initial_profiles() -> list[SavedProfile]:
-    return [
-        SavedProfile(
-            profile_id="wave",
-            name="Моя волна",
-            params=PerceptualParams(0.34, -0.06, 0.41, 0.22, -0.18, 0.30),
-            pipeline_config=PipelineConfig("preference-linear-v1", "parametric-eq-v1", "perceptual-mapper-v1", "candidate-pool-v1", "adaptive-updater-v1"),
-        ),
-        SavedProfile(
-            profile_id="night",
-            name="Night Drive",
-            params=PerceptualParams(0.52, -0.12, 0.18, 0.09, -0.22, 0.12),
-            pipeline_config=PipelineConfig("preference-hybrid-v2", "minimum-phase-eq-v2", "smooth-curve-mapper-v2", "local-search-v2", "confidence-weighted-v2"),
-        ),
-        SavedProfile(
-            profile_id="soft",
-            name="Soft Focus",
-            params=PerceptualParams(0.12, 0.04, -0.08, 0.28, 0.12, 0.34),
-            pipeline_config=PipelineConfig("listener-embedding-v1", "wideband-eq-v1", "target-blend-mapper-v1", "guided-random-v1", "fast-explore-v1"),
-        ),
+    return builtin_profiles()
+
+
+def _migrate_builtin_profiles(
+    profiles: list[SavedProfile],
+    active_profile_id: str,
+) -> tuple[list[SavedProfile], str, bool]:
+    if not any(profile.profile_id in LEGACY_BUILTIN_PROFILE_IDS for profile in profiles):
+        return profiles, active_profile_id, False
+
+    user_profiles = [
+        profile for profile in profiles
+        if profile.profile_id not in LEGACY_BUILTIN_PROFILE_IDS
+        and profile.profile_id not in BUILTIN_PROFILE_IDS
     ]
+    migrated_profiles = [*builtin_profiles(), *user_profiles]
+    migrated_active_id = (
+        migrated_profiles[0].profile_id
+        if active_profile_id in LEGACY_BUILTIN_PROFILE_IDS
+        else active_profile_id
+    )
+    return migrated_profiles, migrated_active_id, True
 
 
 def _clone_params(params: PerceptualParams) -> PerceptualParams:
@@ -140,6 +143,20 @@ def _clone_profile(profile: SavedProfile) -> SavedProfile:
         name=profile.name,
         params=_clone_params(profile.params),
         pipeline_config=_clone_pipeline_config(profile.pipeline_config),
+        frequencies=list(profile.frequencies),
+        eq_db=list(profile.eq_db),
+        preamp_db=profile.preamp_db,
+        preamp_auto_locked=profile.preamp_auto_locked,
+        z_contract=list(profile.z_contract),
+        metadata=dict(profile.metadata),
+    )
+
+
+def _profile_has_production_mapper_curve(profile: SavedProfile) -> bool:
+    return (
+        len(profile.frequencies) == 23
+        and len(profile.eq_db) == 23
+        and profile.pipeline_config.mapper_id == "numpy-model-b-contract-controllable-mlp"
     )
 
 
@@ -334,9 +351,14 @@ class InMemoryEngineStorage:
         persisted_state = load_persisted_domain_state()
         persist_sanitized_state = False
         if persisted_state is not None:
+            migrated_profiles, migrated_active_profile_id, profiles_migrated = _migrate_builtin_profiles(
+                persisted_state.profiles,
+                persisted_state.config.active_profile_id,
+            )
+            persist_sanitized_state = persist_sanitized_state or profiles_migrated
             persisted_config = EngineConfig(
                 audio=replace(persisted_state.config.audio),
-                active_profile_id=persisted_state.config.active_profile_id,
+                active_profile_id=migrated_active_profile_id,
                 processing_enabled=persisted_state.config.processing_enabled,
             )
             if _is_strict_desktop_mode() and _contains_mock_audio_devices(persisted_config.audio):
@@ -347,8 +369,20 @@ class InMemoryEngineStorage:
                 )
                 persisted_config.audio = _default_audio_config()
                 persist_sanitized_state = True
+            if (
+                str(persisted_config.audio.capture_device_id).strip()
+                and str(persisted_config.audio.capture_device_id).strip()
+                == str(persisted_config.audio.output_device_id).strip()
+            ):
+                self._logger.error(
+                    "invalid persisted audio route found; clearing output selection: input=%s output=%s",
+                    persisted_config.audio.capture_device_id,
+                    persisted_config.audio.output_device_id,
+                )
+                persisted_config.audio.output_device_id = ""
+                persist_sanitized_state = True
             self._state = DomainState(
-                profiles=[_clone_profile(profile) for profile in persisted_state.profiles],
+                profiles=[_clone_profile(profile) for profile in migrated_profiles],
                 config=persisted_config,
                 session=None,
             )
@@ -363,6 +397,26 @@ class InMemoryEngineStorage:
                 ),
                 session=None,
             )
+        upgraded_profiles: list[SavedProfile] = []
+        for profile in self._state.profiles:
+            if _profile_has_production_mapper_curve(profile):
+                upgraded_profiles.append(_clone_profile(profile))
+                continue
+            mapped = self._personalization_runtime.map_profile_params(profile.params)
+            upgraded_profiles.append(SavedProfile(
+                profile_id=profile.profile_id,
+                name=profile.name,
+                params=_clone_params(profile.params),
+                pipeline_config=self._personalization_runtime.default_pipeline_config(),
+                frequencies=[float(value) for value in mapped["frequencies"]],
+                eq_db=[float(value) for value in mapped["eqDb"]],
+                preamp_db=float(mapped["preampDb"]),
+                preamp_auto_locked=profile.preamp_auto_locked,
+                z_contract=[float(value) for value in mapped["zContract"]],
+                metadata=dict(profile.metadata),
+            ))
+            persist_sanitized_state = True
+        self._state.profiles = upgraded_profiles
         if persist_sanitized_state:
             self._persist_domain_state()
 
@@ -456,24 +510,71 @@ class InMemoryEngineStorage:
             session=session,
         )
 
-    def resolve_session_preview_target(self, *, session_id: str, target: str) -> tuple[PerceptualParams, str]:
+    def resolve_session_preview_target(self, *, session_id: str, target: str, iteration: int | None = None, pair_version: int | None = None) -> dict[str, Any]:
         current_session = self._state.session
         if current_session is None:
             raise RuntimeError("No active session to preview")
         if current_session.session_id != session_id:
-            raise KeyError(f"sessionId:{session_id}")
+            raise RuntimeError(
+                f"Preview session {session_id!r} does not match the active session "
+                f"{current_session.session_id!r}"
+            )
+
+        resolved = self._personalization_runtime.resolve_preview_curve(
+            session_id=session_id,
+            target=target,
+            iteration=iteration,
+            pair_version=pair_version,
+        )
+        runtime_frequencies = list(resolved.get("frequencies", []))
+        runtime_eq_db = list(resolved.get("eqDb", []))
+        if iteration is not None:
+            return {
+                "params": PerceptualParams.from_dict(resolved["params"]),
+                "label": str(resolved["label"]),
+                "frequencies": runtime_frequencies,
+                "eqDb": runtime_eq_db,
+                "curveSource": str(resolved.get("curveSource", "session_history_23_band")),
+                "iteration": int(resolved["iteration"]),
+                "pairVersion": int(resolved["pairVersion"]),
+            }
 
         if target == "A":
             if current_session.current_pair_a is None:
                 raise RuntimeError("Session pair A is unavailable")
-            return _clone_params(current_session.current_pair_a.params), "Вариант A"
+            pair = current_session.current_pair_a
+            return {
+                "params": _clone_params(pair.params),
+                "label": "Вариант A",
+                "frequencies": runtime_frequencies or list(pair.frequencies),
+                "eqDb": runtime_eq_db or list(pair.eq_db),
+                "curveSource": "session_pair_23_band",
+            }
 
         if target == "B":
             if current_session.current_pair_b is None:
                 raise RuntimeError("Session pair B is unavailable")
-            return _clone_params(current_session.current_pair_b.params), "Вариант B"
+            pair = current_session.current_pair_b
+            return {
+                "params": _clone_params(pair.params),
+                "label": "Вариант B",
+                "frequencies": runtime_frequencies or list(pair.frequencies),
+                "eqDb": runtime_eq_db or list(pair.eq_db),
+                "curveSource": "session_pair_23_band",
+            }
 
-        return _clone_params(current_session.current_base_params), current_session.current_base_label
+        if len(runtime_frequencies) != 23 or len(runtime_eq_db) != 23:
+            mapped_base = self._personalization_runtime.map_profile_params(current_session.current_base_params)
+            runtime_frequencies = list(mapped_base["frequencies"])
+            runtime_eq_db = list(mapped_base["eqDb"])
+
+        return {
+            "params": _clone_params(current_session.current_base_params),
+            "label": current_session.current_base_label,
+            "frequencies": runtime_frequencies,
+            "eqDb": runtime_eq_db,
+            "curveSource": "session_state_23_band",
+        }
 
     def update_engine_config(self, payload: dict[str, Any]) -> EngineConfig:
         audio_payload = payload.get("audio", {})
@@ -491,6 +592,26 @@ class InMemoryEngineStorage:
                 output_device_id=str(audio_payload.get("outputDeviceId", current.audio.output_device_id)),
                 sample_rate=str(audio_payload.get("sampleRate", current.audio.sample_rate)),
                 channels=str(audio_payload.get("channels", current.audio.channels)),
+                capture_device_name=(
+                    str(audio_payload["captureDeviceName"])
+                    if audio_payload.get("captureDeviceName")
+                    else current.audio.capture_device_name
+                ),
+                capture_device_hostapi=(
+                    str(audio_payload["captureDeviceHostapi"])
+                    if audio_payload.get("captureDeviceHostapi")
+                    else current.audio.capture_device_hostapi
+                ),
+                output_device_name=(
+                    str(audio_payload["outputDeviceName"])
+                    if audio_payload.get("outputDeviceName")
+                    else current.audio.output_device_name
+                ),
+                output_device_hostapi=(
+                    str(audio_payload["outputDeviceHostapi"])
+                    if audio_payload.get("outputDeviceHostapi")
+                    else current.audio.output_device_hostapi
+                ),
             ),
             active_profile_id=next_active,
             processing_enabled=bool(runtime_payload.get("processingEnabled", current.processing_enabled)),
@@ -502,6 +623,24 @@ class InMemoryEngineStorage:
                 next_config.audio.output_device_id,
             )
             raise ValueError("Mock audio device ids are not allowed in packaged desktop mode")
+        if next_config.audio.capture_device_id.isdigit() or next_config.audio.output_device_id.isdigit():
+            self._logger.error(
+                "blocked transient PortAudio index before persistence: input=%s output=%s",
+                next_config.audio.capture_device_id,
+                next_config.audio.output_device_id,
+            )
+            raise ValueError("Transient PortAudio device indexes cannot be persisted")
+        if (
+            str(next_config.audio.capture_device_id).strip()
+            and str(next_config.audio.capture_device_id).strip()
+            == str(next_config.audio.output_device_id).strip()
+        ):
+            self._logger.error(
+                "blocked invalid audio config before persistence: input=%s output=%s",
+                next_config.audio.capture_device_id,
+                next_config.audio.output_device_id,
+            )
+            raise ValueError("Capture and output devices must be different")
 
         self._state.config = next_config
         self._persist_domain_state()
@@ -519,18 +658,69 @@ class InMemoryEngineStorage:
         self._persist_domain_state()
         return self.get_main_state()
 
-    def update_profile(self, *, profile_id: str, name: str, params: dict[str, Any]) -> list[SavedProfile]:
+    def update_profile(
+        self,
+        *,
+        profile_id: str,
+        name: str | None = None,
+        params: dict[str, Any] | None = None,
+        z_contract: list[float] | None = None,
+        frequencies: list[float] | None = None,
+        eq_db: list[float] | None = None,
+        preamp_db: float | None = None,
+        preamp_auto_locked: bool | None = None,
+        update_kind: str | None = None,
+        pipeline_config: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        expected_active_profile_id: str | None = None,
+    ) -> list[SavedProfile]:
+        if expected_active_profile_id is not None and self._state.config.active_profile_id != expected_active_profile_id:
+            return self.get_profiles()
         next_profiles: list[SavedProfile] = []
-        next_params = PerceptualParams.from_dict(params)
+        kind = str(update_kind or "legacy")
+        has_exact_curve = frequencies is not None and eq_db is not None and preamp_db is not None
+        should_map = kind in {"legacy", "perceptual"} and not has_exact_curve
+        mapped_from_z = None if not should_map else (
+            self._personalization_runtime.map_profile_z_contract(z_contract) if z_contract is not None else None
+        )
+        if kind in {"legacy", "perceptual"} and mapped_from_z is None and params is None and not has_exact_curve:
+            raise ValueError("params or zContract is required")
         found = False
         for profile in self._state.profiles:
             if profile.profile_id == profile_id:
                 found = True
+                if kind in {"rename", "preamp", "lock"}:
+                    next_profiles.append(SavedProfile(
+                        profile_id=profile.profile_id,
+                        name=profile.name if name is None else name,
+                        params=_clone_params(profile.params),
+                        pipeline_config=_clone_pipeline_config(profile.pipeline_config),
+                        frequencies=list(profile.frequencies),
+                        eq_db=list(profile.eq_db),
+                        preamp_db=profile.preamp_db if preamp_db is None else max(-16.0, min(6.0, float(preamp_db))),
+                        preamp_auto_locked=profile.preamp_auto_locked if preamp_auto_locked is None else bool(preamp_auto_locked),
+                        z_contract=list(profile.z_contract),
+                        metadata=dict(profile.metadata),
+                    ))
+                    continue
+                next_params = PerceptualParams.from_dict(
+                    mapped_from_z["params"] if mapped_from_z is not None else (params or profile.params.to_dict())
+                )
+                preserve_runtime_curve = not has_exact_curve and mapped_from_z is None and next_params == profile.params
+                mapped = None if has_exact_curve else (
+                    mapped_from_z if mapped_from_z is not None else (None if preserve_runtime_curve else self._personalization_runtime.map_profile_params(next_params))
+                )
                 next_profiles.append(SavedProfile(
                     profile_id=profile.profile_id,
-                    name=name,
+                    name=profile.name if name is None else name,
                     params=next_params,
-                    pipeline_config=_clone_pipeline_config(profile.pipeline_config),
+                    pipeline_config=PipelineConfig.from_dict(pipeline_config) if pipeline_config is not None else _clone_pipeline_config(profile.pipeline_config),
+                    frequencies=[float(value) for value in frequencies] if has_exact_curve else (list(profile.frequencies) if preserve_runtime_curve else list(mapped["frequencies"])),
+                    eq_db=[float(value) for value in eq_db] if has_exact_curve else (list(profile.eq_db) if preserve_runtime_curve else list(mapped["eqDb"])),
+                    preamp_db=float(preamp_db) if has_exact_curve else (profile.preamp_db if preserve_runtime_curve else float(mapped["preampDb"])),
+                    preamp_auto_locked=profile.preamp_auto_locked if preamp_auto_locked is None else bool(preamp_auto_locked),
+                    z_contract=[float(value) for value in (z_contract or [])] if has_exact_curve else (list(profile.z_contract) if preserve_runtime_curve else list(mapped["zContract"])),
+                    metadata=dict(metadata) if metadata is not None else dict(profile.metadata),
                 ))
             else:
                 next_profiles.append(_clone_profile(profile))
@@ -539,6 +729,14 @@ class InMemoryEngineStorage:
         self._state.profiles = next_profiles
         self._persist_domain_state()
         return self.get_profiles()
+
+    def map_profile_params(self, *, params: dict[str, Any] | None = None, z_contract: list[float] | None = None) -> dict[str, Any]:
+        """Map editor controls through the same production MLP used by sessions."""
+        if z_contract is not None:
+            return self._personalization_runtime.map_profile_z_contract(z_contract)
+        if params is None:
+            raise ValueError("params or zContract is required")
+        return self._personalization_runtime.map_profile_params(PerceptualParams.from_dict(params))
 
     def delete_profile(self, *, profile_id: str) -> list[SavedProfile]:
         if not any(profile.profile_id == profile_id for profile in self._state.profiles):
@@ -558,11 +756,18 @@ class InMemoryEngineStorage:
         pair_b: dict[str, Any],
         pipeline_config: dict[str, Any],
         session_base_params: dict[str, Any],
+        metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         pair_a_params = PerceptualParams.from_dict(pair_a["params"])
         pair_b_params = PerceptualParams.from_dict(pair_b["params"])
         fallback_params = PerceptualParams.from_dict(session_base_params)
         chosen_params = pair_a_params if final_choice == "A" else pair_b_params if final_choice == "B" else fallback_params
+        chosen_pair = pair_a if final_choice == "A" else pair_b if final_choice == "B" else None
+        chosen_frequencies = [float(value) for value in (chosen_pair or {}).get("frequencies", [])]
+        chosen_eq_db = [float(value) for value in (chosen_pair or {}).get("eqDb", (chosen_pair or {}).get("eq_db", []))]
+        mapped = None if len(chosen_frequencies) == len(chosen_eq_db) == 23 else self._personalization_runtime.map_profile_params(chosen_params)
+        if mapped is None and (chosen_pair or {}).get("preampDb", (chosen_pair or {}).get("preamp_db")) is None:
+            raise ValueError("preampDb is required when saving an exact EQ curve")
         slug = _slugify_profile_name(name)
         profile_id = slug
         suffix = 1
@@ -575,6 +780,12 @@ class InMemoryEngineStorage:
             name=name,
             params=chosen_params,
             pipeline_config=PipelineConfig.from_dict(pipeline_config),
+            frequencies=chosen_frequencies if mapped is None else list(mapped["frequencies"]),
+            eq_db=chosen_eq_db if mapped is None else list(mapped["eqDb"]),
+            preamp_db=float((chosen_pair or {}).get("preampDb", (chosen_pair or {}).get("preamp_db"))) if mapped is None else float(mapped["preampDb"]),
+            preamp_auto_locked=bool((chosen_pair or {}).get("preampAutoLocked", (chosen_pair or {}).get("preamp_auto_locked", False))),
+            z_contract=[float(value) for value in (chosen_pair or {}).get("zContract", (chosen_pair or {}).get("z_contract", []))] if mapped is None else list(mapped["zContract"]),
+            metadata=dict(metadata or {}),
         )
         self._state.profiles.append(saved_profile)
         self._state.config.active_profile_id = profile_id
@@ -590,23 +801,42 @@ class InMemoryEngineStorage:
         *,
         name: str,
         final_choice: str,
+        completion_reason: str = "manual",
+        finalization_key: str = "",
+        selection_source: str = "current",
+        source_iteration: int | None = None,
+        source_pair_version: int | None = None,
+        source_target: str | None = None,
+        preamp_db: float | None = None,
+        preamp_auto_locked: bool = False,
     ) -> dict[str, Any]:
         result = self._personalization_runtime.save_profile_from_session(
             name=name,
             final_choice=final_choice,
+            completion_reason=completion_reason,
+            finalization_key=finalization_key,
+            selection_source=selection_source,
+            source_iteration=source_iteration,
+            source_pair_version=source_pair_version,
+            source_target=source_target,
+            preamp_db=preamp_db,
+            preamp_auto_locked=preamp_auto_locked,
         )
         saved_payload = dict(result["savedProfile"])
         profile_id = str(saved_payload["id"])
+        existing_profile = next((profile for profile in self._state.profiles if profile.profile_id == profile_id), None)
+        if existing_profile is not None:
+            return {
+                "profileId": profile_id,
+                "profiles": [profile.to_dict() for profile in self.get_profiles()],
+                "savedProfile": saved_payload,
+                "profilePath": result.get("profilePath"),
+            }
         existing_ids = {profile.profile_id for profile in self._state.profiles}
         while profile_id in existing_ids:
             profile_id = f"{saved_payload['id']}-{uuid4().hex[:4]}"
 
-        saved_profile = SavedProfile(
-            profile_id=profile_id,
-            name=str(saved_payload["name"]),
-            params=PerceptualParams.from_dict(saved_payload["params"]),
-            pipeline_config=PipelineConfig.from_dict(saved_payload["pipelineConfig"]),
-        )
+        saved_profile = SavedProfile.from_dict({**saved_payload, "id": profile_id})
         self._state.profiles.append(saved_profile)
         self._state.config.active_profile_id = profile_id
         self._persist_domain_state()
@@ -818,6 +1048,17 @@ class InMemoryEngineStorage:
                 "readyStep": snapshot.ready_step,
                 "feedbackCount": snapshot.feedback_count,
                 "stepsCount": snapshot.steps_count,
+                "completedSteps": snapshot.completed_steps,
+                "isStable": snapshot.is_stable,
+                "stabilityReason": snapshot.stability_reason,
+                "stabilityPromptPending": snapshot.stability_prompt_pending,
+                "firstStabilityDetectedAtStep": snapshot.first_stability_detected_at_step,
+                "lastStabilityDetectedAtStep": snapshot.last_stability_detected_at_step,
+                "lastStabilityPromptedAtStep": snapshot.last_stability_prompted_at_step,
+                "lastStabilityDecision": snapshot.last_stability_decision,
+                "nextStabilityPromptEligibleAtStep": snapshot.next_stability_prompt_eligible_at_step,
+                "finalized": snapshot.finalized,
+                "completionReason": snapshot.completion_reason,
                 "mapperVersion": snapshot.mapper_version,
                 "strategy": snapshot.strategy,
                 "pairSource": snapshot.pair_source,
@@ -840,15 +1081,30 @@ class InMemoryEngineStorage:
     def generate_next_pair(self, payload: dict[str, Any]) -> SessionSnapshot:
         payload = {**payload, "profiles": [profile.to_dict() for profile in self.get_profiles()]}
         snapshot = self._personalization_runtime.generate_next_pair(payload)
-        history = [*(self._state.session.history if self._state.session is not None else [])]
-        history.append({
-            "iteration": snapshot.iteration,
-            "selectedTarget": snapshot.last_selected_target,
-            "feedback": snapshot.last_feedback,
-            "baseLabel": snapshot.session_base_label,
-            "generationMode": snapshot.pair_source,
-            "readyMarkerSet": snapshot.ready_marker_set,
-            "readyStep": snapshot.ready_step,
-        })
+        previous_session = self._state.session
+        history = [*(previous_session.history if previous_session is not None else [])]
+        is_duplicate = previous_session is not None and snapshot.pair_version == previous_session.pair_version
+        if not is_duplicate:
+            history.append({
+                "iteration": snapshot.iteration,
+                "selectedTarget": snapshot.last_selected_target,
+                "feedback": snapshot.last_feedback,
+                "baseLabel": snapshot.session_base_label,
+                "generationMode": snapshot.pair_source,
+                "readyMarkerSet": snapshot.ready_marker_set,
+                "readyStep": snapshot.ready_step,
+            })
         self._sync_session_from_snapshot(snapshot, session_base_profile_id=str(payload["sessionBaseProfileId"]), history=history[-128:])
+        return snapshot
+
+    def continue_session(self, *, decision_id: str) -> SessionSnapshot:
+        snapshot = self._personalization_runtime.continue_session(decision_id=decision_id)
+        current = self._state.session
+        if current is None:
+            raise RuntimeError("No active personalization session")
+        self._sync_session_from_snapshot(
+            snapshot,
+            session_base_profile_id=current.session_base_profile_id,
+            history=current.history,
+        )
         return snapshot

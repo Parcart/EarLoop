@@ -1,4 +1,6 @@
 import {
+  BUILTIN_PROFILE_IDS,
+  LEGACY_BUILTIN_PROFILE_IDS,
   SESSION_DEFAULT_PROFILE_ID,
   defaultPipelineConfig,
   initialSavedProfiles,
@@ -13,6 +15,10 @@ export type EngineAudioConfig = {
   outputDeviceId: string;
   sampleRate: string;
   channels: string;
+  captureDeviceName?: string | null;
+  captureDeviceHostapi?: string | null;
+  outputDeviceName?: string | null;
+  outputDeviceHostapi?: string | null;
 };
 
 export type EngineConfig = {
@@ -82,7 +88,20 @@ function cloneProfiles(profiles: SavedProfile[]): SavedProfile[] {
     ...profile,
     params: { ...profile.params },
     pipelineConfig: { ...(profile.pipelineConfig ?? defaultPipelineConfig) },
+    frequencies: profile.frequencies ? [...profile.frequencies] : undefined,
+    eqDb: profile.eqDb ? [...profile.eqDb] : undefined,
+    preampDb: profile.preampDb,
   }));
+}
+
+function migrateBuiltinProfiles(profiles: SavedProfile[]): SavedProfile[] {
+  if (!profiles.some((profile) => LEGACY_BUILTIN_PROFILE_IDS.has(profile.id))) {
+    return cloneProfiles(profiles);
+  }
+  const userProfiles = profiles.filter((profile) => (
+    !LEGACY_BUILTIN_PROFILE_IDS.has(profile.id) && !BUILTIN_PROFILE_IDS.has(profile.id)
+  ));
+  return cloneProfiles([...initialSavedProfiles, ...userProfiles]);
 }
 
 function cloneEngineConfig(config: EngineConfig): EngineConfig {
@@ -92,6 +111,10 @@ function cloneEngineConfig(config: EngineConfig): EngineConfig {
       captureSourceType: config.audio.captureSourceType ?? "input",
       captureDeviceId: config.audio.captureDeviceId ?? config.audio.inputDeviceId,
       inputDeviceId: config.audio.captureDeviceId ?? config.audio.inputDeviceId,
+      captureDeviceName: config.audio.captureDeviceName ?? null,
+      captureDeviceHostapi: config.audio.captureDeviceHostapi ?? null,
+      outputDeviceName: config.audio.outputDeviceName ?? null,
+      outputDeviceHostapi: config.audio.outputDeviceHostapi ?? null,
     },
     defaults: { ...config.defaults },
     runtime: {
@@ -134,7 +157,7 @@ function sanitizeEngineDomainState(value: unknown): EngineDomainState {
 
   const candidate = value as Partial<EngineDomainState>;
   const profiles = Array.isArray(candidate.profiles) && candidate.profiles.length > 0
-    ? cloneProfiles(candidate.profiles as SavedProfile[])
+    ? migrateBuiltinProfiles(candidate.profiles as SavedProfile[])
     : cloneProfiles(defaultEngineDomainState.profiles);
 
   const fallbackActiveProfileId = profiles[0]?.id ?? SESSION_DEFAULT_PROFILE_ID;
@@ -154,6 +177,10 @@ function sanitizeEngineDomainState(value: unknown): EngineDomainState {
         outputDeviceId: configCandidate?.audio?.outputDeviceId ?? defaultEngineDomainState.config.audio.outputDeviceId,
         sampleRate: configCandidate?.audio?.sampleRate ?? defaultEngineDomainState.config.audio.sampleRate,
         channels: configCandidate?.audio?.channels ?? defaultEngineDomainState.config.audio.channels,
+        captureDeviceName: configCandidate?.audio?.captureDeviceName ?? null,
+        captureDeviceHostapi: configCandidate?.audio?.captureDeviceHostapi ?? null,
+        outputDeviceName: configCandidate?.audio?.outputDeviceName ?? null,
+        outputDeviceHostapi: configCandidate?.audio?.outputDeviceHostapi ?? null,
       },
       defaults: {
         activeProfileId: profiles.some((profile) => profile.id === configCandidate?.defaults?.activeProfileId)

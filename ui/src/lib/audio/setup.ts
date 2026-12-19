@@ -1,9 +1,12 @@
 import type { AudioDevicesCatalog, EngineStatus } from "@/lib/api/engine.types";
 import type { AudioDeviceOption, AudioDevices } from "@/lib/types/ui";
+import type { EngineAudioConfig } from "@/lib/storage/engine-storage";
+import type { PersistedAudioDeviceDescriptor } from "@/lib/storage/ui-settings";
 
 export type BackendMode = "real" | "mock" | "unknown";
 export type CaptureSourceType = "input" | "render_loopback";
 export type CaptureSourceSupportState = "supported" | "unsupported";
+export type SavedDeviceResolutionState = "resolved" | "ambiguous" | "unavailable";
 const WASAPI_FALLBACK_HOSTAPI = "Windows WASAPI";
 const LOOPBACK_SUPPORT_REASON = "WASAPI loopback пока не поддерживается текущим runtime EarLoop";
 
@@ -22,6 +25,17 @@ export type CaptureSourceOption = {
   isSupported: boolean;
   supportReason: string | null;
   hostapi: string | null;
+  device: AudioDeviceOption;
+};
+
+export type OnboardingCaptureOption = {
+  deviceId: string;
+  label: string;
+  captureSourceType: CaptureSourceType;
+  transport: "WASAPI" | "MME";
+  recommended: boolean;
+  supportsLoopback: boolean;
+  legacy: boolean;
   device: AudioDeviceOption;
 };
 
@@ -79,6 +93,146 @@ export type AudioDiagnosticsPayload = {
   forceAudioSetupScreen?: boolean;
 };
 
+export type SavedDeviceResolution = {
+  state: SavedDeviceResolutionState;
+  device: AudioDeviceOption | null;
+};
+
+export type SavedAudioRouteResolution = {
+  state: SavedDeviceResolutionState;
+  capture: SavedDeviceResolution;
+  output: SavedDeviceResolution;
+  message: string | null;
+};
+
+export function normalizeAudioDeviceName(value: string | null | undefined) {
+  return String(value ?? "").trim().replace(/\s+/g, " ").toLocaleLowerCase("ru-RU");
+}
+
+export function formatAudioDeviceRecoveryError(error: string | null | undefined) {
+  const normalized = String(error ?? "").toLocaleLowerCase("ru-RU");
+  if (normalized.includes("ambiguous") || normalized.includes("несколько устройств")) {
+    return "Найдено несколько устройств с таким именем. Выберите нужное устройство.";
+  }
+  if (
+    normalized.includes("device is unavailable")
+    || normalized.includes("device_unavailable")
+    || normalized.includes("устройство сейчас недоступно")
+  ) {
+    return "Ранее выбранное устройство сейчас недоступно.";
+  }
+  return error ?? null;
+}
+
+function resolveStableEndpointId(device: AudioDeviceOption) {
+  return device.endpointId ?? device.loopbackEndpointId ?? null;
+}
+
+export function describeAudioDeviceSelection({
+  catalog,
+  deviceId,
+  direction,
+}: {
+  catalog: AudioDevicesCatalog;
+  deviceId: string | null | undefined;
+  direction: "input" | "output";
+}): PersistedAudioDeviceDescriptor | null {
+  const options = direction === "input" ? catalog.inputs : catalog.outputs;
+  const device = options.find((option) => (
+    option.deviceId === deviceId
+    || option.endpointId === deviceId
+    || option.loopbackEndpointId === deviceId
+  ));
+  if (!device) return null;
+  return {
+    endpointId: resolveStableEndpointId(device),
+    name: device.label,
+    direction,
+    hostapi: device.hostapi,
+  };
+}
+
+export function resolveSavedDevice(
+  savedDevice: PersistedAudioDeviceDescriptor | null | undefined,
+  currentDevices: AudioDeviceOption[],
+): SavedDeviceResolution {
+  if (!savedDevice) return { state: "unavailable", device: null };
+  const candidates = currentDevices.filter((device) => device.kind === savedDevice.direction);
+  const endpointKey = normalizeAudioDeviceName(savedDevice.endpointId);
+  if (endpointKey) {
+    const endpointMatches = candidates.filter((device) => [
+      device.endpointId,
+      device.loopbackEndpointId,
+      device.deviceId,
+    ].some((identity) => normalizeAudioDeviceName(identity) === endpointKey));
+    if (endpointMatches.length === 1) return { state: "resolved", device: endpointMatches[0] };
+    if (endpointMatches.length > 1) return { state: "ambiguous", device: null };
+  }
+
+  const nameKey = normalizeAudioDeviceName(savedDevice.name);
+  const hostapiKey = normalizeAudioDeviceName(savedDevice.hostapi);
+  const nameMatches = candidates.filter((device) => (
+    nameKey
+    && normalizeAudioDeviceName(device.label) === nameKey
+    && (!hostapiKey || normalizeAudioDeviceName(device.hostapi) === hostapiKey)
+  ));
+  if (nameMatches.length === 1) return { state: "resolved", device: nameMatches[0] };
+  if (nameMatches.length > 1) return { state: "ambiguous", device: null };
+  return { state: "unavailable", device: null };
+}
+
+function descriptorFromConfig(
+  config: EngineAudioConfig,
+  role: "capture" | "output",
+  fallback?: PersistedAudioDeviceDescriptor | null,
+): PersistedAudioDeviceDescriptor | null {
+  const isCapture = role === "capture";
+  const endpointId = isCapture
+    ? (config.captureDeviceId ?? config.inputDeviceId)
+    : config.outputDeviceId;
+  const name = isCapture ? config.captureDeviceName : config.outputDeviceName;
+  const hostapi = isCapture ? config.captureDeviceHostapi : config.outputDeviceHostapi;
+  const direction = isCapture && config.captureSourceType === "input" ? "input" : "output";
+  if (name) return { endpointId, name, direction, hostapi: hostapi ?? null };
+  if (fallback?.direction === direction) return fallback;
+  if (!endpointId || /^\d+$/.test(endpointId)) return null;
+  return { endpointId, name: endpointId, direction, hostapi: hostapi ?? null };
+}
+
+export function resolveSavedAudioRoute({
+  config,
+  catalog,
+  fallbackCapture,
+  fallbackOutput,
+}: {
+  config: EngineAudioConfig;
+  catalog: AudioDevicesCatalog;
+  fallbackCapture?: PersistedAudioDeviceDescriptor | null;
+  fallbackOutput?: PersistedAudioDeviceDescriptor | null;
+}): SavedAudioRouteResolution {
+  const captureDescriptor = descriptorFromConfig(config, "capture", fallbackCapture);
+  const outputDescriptor = descriptorFromConfig(config, "output", fallbackOutput);
+  const captureOptions = captureDescriptor?.direction === "input" ? catalog.inputs : catalog.outputs;
+  const capture = resolveSavedDevice(captureDescriptor, captureOptions);
+  const output = resolveSavedDevice(outputDescriptor, catalog.outputs);
+  const states = [capture.state, output.state];
+  const state: SavedDeviceResolutionState = states.includes("ambiguous")
+    ? "ambiguous"
+    : states.includes("unavailable")
+      ? "unavailable"
+      : "resolved";
+  return {
+    state,
+    capture,
+    output,
+    message: state === "ambiguous"
+      ? "Найдено несколько устройств с таким именем. Выберите нужное устройство."
+      : state === "unavailable"
+        ? "Ранее выбранное устройство сейчас недоступно."
+        : null,
+  };
+}
+
 function resolveConfigCaptureDeviceId(
   config: { captureDeviceId?: string | null; inputDeviceId?: string | null } | null | undefined,
 ) {
@@ -103,13 +257,123 @@ export function isVirtualCableInputDevice(device: AudioDeviceOption) {
   return device.kind === "input" && device.label.toLowerCase().includes("cable output");
 }
 
+export function isVirtualCableRenderDevice(device: AudioDeviceOption) {
+  return device.kind === "output" && device.label.toLowerCase().includes("cable input");
+}
+
 export function isVirtualCableDevice(device: AudioDeviceOption) {
   const label = device.label.toLowerCase();
   return label.includes("vb-audio") || label.includes("cable ");
 }
 
 export function isPhysicalOutputDevice(device: AudioDeviceOption) {
-  return device.kind === "output" && !isVirtualCableDevice(device);
+  return device.kind === "output"
+    && device.maxOutputChannels !== 0
+    && !isVirtualCableDevice(device);
+}
+
+export function isSameCatalogDevice(
+  inputDeviceId: string | null | undefined,
+  outputDeviceId: string | null | undefined,
+) {
+  const input = String(inputDeviceId ?? "").trim();
+  const output = String(outputDeviceId ?? "").trim();
+  return Boolean(input && output && input === output);
+}
+
+function resolveCatalogOutput(
+  catalog: AudioDevicesCatalog,
+  value: string | null | undefined,
+) {
+  const normalized = String(value ?? "").trim().toLocaleLowerCase("ru-RU");
+  if (!normalized) return null;
+  return catalog.outputs.find((option) => (
+    option.deviceId === value
+    || option.label.trim().toLocaleLowerCase("ru-RU") === normalized
+    || option.loopbackEndpointId?.trim().toLocaleLowerCase("ru-RU") === normalized
+  )) ?? null;
+}
+
+export function isAudioRouteDeviceConflict({
+  catalog,
+  captureDeviceId,
+  outputDeviceId,
+  captureSourceType,
+}: {
+  catalog: AudioDevicesCatalog;
+  captureDeviceId: string | null | undefined;
+  outputDeviceId: string | null | undefined;
+  captureSourceType?: CaptureSourceType | null;
+}) {
+  if (isSameCatalogDevice(captureDeviceId, outputDeviceId)) return true;
+  const effectiveSourceType = captureSourceType ?? resolveCaptureSourceType(catalog, captureDeviceId);
+  if (effectiveSourceType !== "render_loopback") return false;
+
+  const captureRender = resolveCatalogOutput(catalog, captureDeviceId);
+  const playbackRender = resolveCatalogOutput(catalog, outputDeviceId);
+  if (!captureRender || !playbackRender) return false;
+  return captureRender.deviceId === playbackRender.deviceId
+    || Boolean(
+      captureRender.loopbackEndpointId
+      && playbackRender.loopbackEndpointId
+      && captureRender.loopbackEndpointId === playbackRender.loopbackEndpointId,
+    );
+}
+
+export function resolveOnboardingCaptureOptions(
+  catalog: AudioDevicesCatalog,
+): OnboardingCaptureOption[] {
+  const renderOptions = resolveWasapiOutputs(catalog)
+    .filter((device) => device.supportsLoopback === true)
+    .map((device): OnboardingCaptureOption => ({
+      deviceId: device.loopbackEndpointId ?? device.deviceId,
+      label: device.label,
+      captureSourceType: "render_loopback",
+      transport: "WASAPI",
+      recommended: isVirtualCableRenderDevice(device),
+      supportsLoopback: true,
+      legacy: false,
+      device,
+    }))
+    .sort((left, right) => (
+      Number(right.recommended) - Number(left.recommended)
+      || left.label.localeCompare(right.label, "ru")
+    ));
+  const legacyCable = catalog.inputs.find((device) => (
+    device.hostapi === "MME" && isVirtualCableInputDevice(device)
+  ));
+  if (!legacyCable) return renderOptions;
+  return [
+    ...renderOptions,
+    {
+      deviceId: legacyCable.deviceId,
+      label: legacyCable.label,
+      captureSourceType: "input",
+      transport: "MME",
+      recommended: false,
+      supportsLoopback: false,
+      legacy: true,
+      device: legacyCable,
+    },
+  ];
+}
+
+export function resolveOnboardingVBCableCaptureOption(
+  catalog: AudioDevicesCatalog,
+): OnboardingCaptureOption | null {
+  const options = resolveOnboardingCaptureOptions(catalog);
+  return options.find((option) => (
+    option.captureSourceType === "render_loopback"
+    && isVirtualCableRenderDevice(option.device)
+  )) ?? options.find((option) => (
+    option.captureSourceType === "input"
+    && isVirtualCableInputDevice(option.device)
+  )) ?? null;
+}
+
+export function resolveOnboardingPhysicalOutputs(catalog: AudioDevicesCatalog) {
+  return resolveWasapiOutputs(catalog)
+    .filter(isPhysicalOutputDevice);
 }
 
 export function isMockDeviceId(deviceId: string | null | undefined) {
@@ -118,6 +382,14 @@ export function isMockDeviceId(deviceId: string | null | undefined) {
 
 export function resolveWasapiInputs(catalog: AudioDevicesCatalog) {
   return catalog.inputs.filter(isWasapiDevice);
+}
+
+export function resolveLegacyCaptureInputs(catalog: AudioDevicesCatalog) {
+  return catalog.inputs.filter((device) => device.hostapi === "MME" && isVirtualCableInputDevice(device));
+}
+
+function resolveCaptureInputs(catalog: AudioDevicesCatalog) {
+  return [...resolveWasapiInputs(catalog), ...resolveLegacyCaptureInputs(catalog)];
 }
 
 export function resolveWasapiOutputs(catalog: AudioDevicesCatalog) {
@@ -137,7 +409,9 @@ function formatCaptureSourceDisplayLabel(device: AudioDeviceOption, sourceType: 
 function buildCaptureSourceOption(device: AudioDeviceOption, sourceType: CaptureSourceType): CaptureSourceOption {
   const isSupported = sourceType === "input" || Boolean(device.supportsLoopback);
   return {
-    deviceId: device.deviceId,
+    deviceId: sourceType === "render_loopback"
+      ? device.loopbackEndpointId ?? device.deviceId
+      : device.deviceId,
     label: device.label,
     displayLabel: formatCaptureSourceDisplayLabel(device, sourceType),
     sourceType,
@@ -185,10 +459,17 @@ function ensureCaptureSourceOption(
 ) {
   if (!deviceId) return options;
   if (options.some((option) => option.deviceId === deviceId)) return options;
-  const inputDevice = resolveWasapiInputs(catalog).find((option) => option.deviceId === deviceId);
+  const inputDevice = resolveCaptureInputs(catalog).find((option) => option.deviceId === deviceId);
   if (inputDevice) return [...options, buildCaptureSourceOption(inputDevice, "input")];
-  const outputDevice = resolveWasapiOutputs(catalog).find((option) => option.deviceId === deviceId);
-  if (outputDevice) return [...options, buildCaptureSourceOption(outputDevice, "render_loopback")];
+  const outputDevice = resolveWasapiOutputs(catalog).find((option) => (
+    option.deviceId === deviceId || option.loopbackEndpointId === deviceId
+  ));
+  if (outputDevice) {
+    return [
+      ...options,
+      { ...buildCaptureSourceOption(outputDevice, "render_loopback"), deviceId },
+    ];
+  }
   const missingOption: CaptureSourceOption = {
     deviceId,
     label: `Недоступное устройство (${deviceId})`,
@@ -206,12 +487,16 @@ function ensureCaptureSourceOption(
 
 export function resolveWasapiCaptureCandidates(catalog: AudioDevicesCatalog) {
   const byId = new Map<string, AudioDeviceOption>();
-  for (const device of resolveWasapiInputs(catalog)) {
+  for (const device of resolveCaptureInputs(catalog)) {
     byId.set(device.deviceId, device);
   }
   for (const device of resolveWasapiOutputs(catalog)) {
     if (!byId.has(device.deviceId)) {
       byId.set(device.deviceId, device);
+    }
+    const captureDeviceId = device.loopbackEndpointId ?? device.deviceId;
+    if (!byId.has(captureDeviceId)) {
+      byId.set(captureDeviceId, { ...device, deviceId: captureDeviceId });
     }
   }
   return [...byId.values()];
@@ -223,6 +508,7 @@ export function resolveCaptureSourceOptions(catalog: AudioDevicesCatalog) {
     ...resolveWasapiOutputs(catalog)
       .filter((device) => !resolveWasapiInputs(catalog).some((input) => input.deviceId === device.deviceId))
       .map((device) => buildCaptureSourceOption(device, "render_loopback")),
+    ...resolveLegacyCaptureInputs(catalog).map((device) => buildCaptureSourceOption(device, "input")),
   ];
 }
 
@@ -291,8 +577,10 @@ function resolveRequestedInput(
 
 function resolveCaptureSourceType(catalog: AudioDevicesCatalog, deviceId: string | null | undefined): CaptureSourceType | null {
   if (!deviceId) return null;
-  if (resolveWasapiInputs(catalog).some((device) => device.deviceId === deviceId)) return "input";
-  if (resolveWasapiOutputs(catalog).some((device) => device.deviceId === deviceId)) return "render_loopback";
+  if (resolveCaptureInputs(catalog).some((device) => device.deviceId === deviceId)) return "input";
+  if (resolveWasapiOutputs(catalog).some((device) => (
+    device.deviceId === deviceId || device.loopbackEndpointId === deviceId
+  ))) return "render_loopback";
   return null;
 }
 
@@ -363,12 +651,18 @@ export function pickAutoOutputIdForCapture({
   fallbackOutputId?: string | null;
   catalog: AudioDevicesCatalog;
 }) {
-  const wasapiInputs = resolveWasapiInputs(catalog);
+  const captureInputs = resolveCaptureInputs(catalog);
   const wasapiOutputs = resolveWasapiOutputs(catalog);
   const captureSources = resolveCaptureSourceOptions(catalog);
   const requestedCaptureSource = resolveRequestedCaptureSource(captureDeviceId, captureSources);
-  const requestedInput = resolveRequestedInput(requestedCaptureSource, wasapiInputs);
-  const compatibleOutputs = resolveCompatibleOutputsForInput(requestedInput, wasapiOutputs);
+  const requestedInput = resolveRequestedInput(requestedCaptureSource, captureInputs);
+  const compatibleOutputs = resolveCompatibleOutputsForInput(requestedInput, wasapiOutputs)
+    .filter((option) => !isAudioRouteDeviceConflict({
+      catalog,
+      captureDeviceId,
+      outputDeviceId: option.deviceId,
+      captureSourceType: requestedCaptureSource?.sourceType,
+    }));
 
   const findOutput = (deviceId: string | null | undefined) => {
     if (!deviceId) return null;
@@ -378,7 +672,7 @@ export function pickAutoOutputIdForCapture({
   };
 
   const requestedCurrentOutput = findOutput(currentOutputId);
-  if (requestedCurrentOutput) {
+  if (requestedCurrentOutput && isPhysicalOutputDevice(requestedCurrentOutput)) {
     return requestedCurrentOutput.deviceId;
   }
 
@@ -392,10 +686,11 @@ export function pickAutoOutputIdForCapture({
     return requestedFallbackOutput.deviceId;
   }
 
-  return compatibleOutputs.find(isPhysicalOutputDevice)?.deviceId
-    ?? compatibleOutputs.find((option) => option.isDefault)?.deviceId
-    ?? compatibleOutputs[0]?.deviceId
-    ?? "";
+  const defaultPhysicalOutputs = compatibleOutputs.filter((option) => isPhysicalOutputDevice(option) && option.isDefault);
+  if (defaultPhysicalOutputs.length === 1) return defaultPhysicalOutputs[0].deviceId;
+
+  const physicalOutputs = compatibleOutputs.filter(isPhysicalOutputDevice);
+  return physicalOutputs.length === 1 ? physicalOutputs[0].deviceId : "";
 }
 
 export function resolveAudioPair(
@@ -426,12 +721,19 @@ export function resolveAudioPairWithAutoOutput({
 }) {
   const captureCandidates = resolveWasapiCaptureCandidates(catalog);
   const captureSourceOptions = resolveCaptureSourceOptions(catalog);
-  const wasapiInputs = resolveWasapiInputs(catalog);
+  const captureInputs = resolveCaptureInputs(catalog);
   const wasapiOutputs = resolveWasapiOutputs(catalog);
   const selectedCaptureCandidate = resolveRequestedCaptureCandidate(captureDeviceId, captureCandidates);
   const selectedCaptureSource = resolveRequestedCaptureSource(captureDeviceId, captureSourceOptions);
-  const selectedInput = resolveRequestedInput(selectedCaptureSource, wasapiInputs);
-  const filteredOutputs = resolveCompatibleOutputsForInput(selectedInput, wasapiOutputs);
+  const selectedInput = resolveRequestedInput(selectedCaptureSource, captureInputs);
+  const filteredOutputs = resolveCompatibleOutputsForInput(selectedInput, wasapiOutputs)
+    .filter(isPhysicalOutputDevice)
+    .filter((option) => !isAudioRouteDeviceConflict({
+      catalog,
+      captureDeviceId,
+      outputDeviceId: option.deviceId,
+      captureSourceType: selectedCaptureSource?.sourceType,
+    }));
   const resolvedOutputId = pickAutoOutputIdForCapture({
     captureDeviceId,
     currentOutputId: outputDeviceId,
@@ -440,14 +742,10 @@ export function resolveAudioPairWithAutoOutput({
     catalog,
   });
   const resolvedOutput = filteredOutputs.find((option) => option.deviceId === resolvedOutputId)
-    ?? filteredOutputs.find((option) => option.deviceId === outputDeviceId)
-    ?? wasapiOutputs.find((option) => option.deviceId === resolvedOutputId)
-    ?? wasapiOutputs.find((option) => option.deviceId === outputDeviceId)
-    ?? filteredOutputs[0]
     ?? null;
   const filteredInputs = resolvedOutput?.compatibleDeviceIds?.length
-    ? wasapiInputs.filter((option) => resolvedOutput.compatibleDeviceIds?.includes(option.deviceId))
-    : wasapiInputs;
+    ? captureInputs.filter((option) => resolvedOutput.compatibleDeviceIds?.includes(option.deviceId))
+    : captureInputs;
   const resolvedInput = filteredInputs.find((option) => option.deviceId === captureDeviceId)
     ?? selectedInput
     ?? filteredInputs[0]
@@ -459,7 +757,7 @@ export function resolveAudioPairWithAutoOutput({
 
   return {
     input: selectedCaptureCandidate?.deviceId ?? captureDeviceId,
-    output: resolvedOutput?.deviceId ?? outputDeviceId,
+    output: resolvedOutput?.deviceId ?? "",
     sampleRate: sharedSampleRate,
   };
 }
@@ -476,7 +774,9 @@ export function resolveAudioDeviceLabel(
 ) {
   const resolvedId = String(deviceId ?? "");
   if (!resolvedId) return "Not selected";
-  const device = [...catalog.inputs, ...catalog.outputs].find((option) => option.deviceId === resolvedId);
+  const device = [...catalog.inputs, ...catalog.outputs].find((option) => (
+    option.deviceId === resolvedId || option.loopbackEndpointId === resolvedId
+  ));
   return device ? formatAudioDeviceLabel(device) : `Недоступное устройство (${resolvedId})`;
 }
 
@@ -534,16 +834,20 @@ function resolveLoopbackEndpointId(
   deviceId: string | null | undefined,
 ) {
   if (sourceType !== "render_loopback" || !deviceId) return null;
-  return resolveWasapiOutputs(catalog).find((device) => device.deviceId === deviceId)?.loopbackEndpointId ?? null;
+  return resolveWasapiOutputs(catalog).find((device) => (
+    device.deviceId === deviceId || device.loopbackEndpointId === deviceId
+  ))?.loopbackEndpointId ?? null;
 }
 
 export function validateAudioRoute({
+  catalog,
   selectedCaptureSource,
   selectedInput,
   selectedOutput,
   backendMode,
   runtimeStatus,
 }: {
+  catalog: AudioDevicesCatalog;
   selectedCaptureSource: CaptureSourceOption | null;
   selectedInput: AudioDeviceOption | null;
   selectedOutput: AudioDeviceOption | null;
@@ -556,10 +860,15 @@ export function validateAudioRoute({
   if (!selectedOutput) {
     return { valid: false, reason: "no output device selected" };
   }
-  if (selectedCaptureSource.sourceType === "render_loopback" && selectedCaptureSource.deviceId === selectedOutput.deviceId) {
+  if (isAudioRouteDeviceConflict({
+    catalog,
+    captureDeviceId: selectedCaptureSource.deviceId,
+    outputDeviceId: selectedOutput.deviceId,
+    captureSourceType: selectedCaptureSource.sourceType,
+  })) {
     return {
       valid: false,
-      reason: "Нельзя использовать одно и то же устройство для loopback-захвата и вывода",
+      reason: "Устройство ввода и вывода не могут совпадать. Выберите другой физический выход.",
     };
   }
   if (backendMode === "mock") {
@@ -568,7 +877,7 @@ export function validateAudioRoute({
   if (runtimeStatus?.status === "failed" || runtimeStatus?.status === "device_unavailable") {
     return {
       valid: false,
-      reason: runtimeStatus.lastError ?? "backend audio error",
+      reason: formatAudioDeviceRecoveryError(runtimeStatus.lastError) ?? "backend audio error",
     };
   }
   if (!selectedCaptureSource.isSupported) {
@@ -589,20 +898,22 @@ export function evaluateAudioSetupEnvironment(
   engineStatus?: EngineStatus,
 ): AudioSetupEvaluation {
   const runtimeStatus = engineStatus?.audioStatus;
-  const attemptedInputId = resolveConfigCaptureDeviceId(runtimeStatus?.desiredConfig) ?? devices.input;
-  const attemptedOutputId = runtimeStatus?.desiredConfig?.outputDeviceId ?? devices.output;
-  const captureCandidates = ensureDeviceOption(resolveWasapiCaptureCandidates(catalog), attemptedInputId, "input");
-  const captureSourceOptions = ensureCaptureSourceOption(resolveCaptureSourceOptions(catalog), catalog, attemptedInputId);
+  const attemptedInputId = devices.input || resolveConfigCaptureDeviceId(runtimeStatus?.desiredConfig);
+  const attemptedOutputId = devices.output || runtimeStatus?.desiredConfig?.outputDeviceId;
+  const captureCandidates = ensureDeviceOption(resolveWasapiCaptureCandidates(catalog), devices.input ? attemptedInputId : null, "input");
+  const captureSourceOptions = ensureCaptureSourceOption(resolveCaptureSourceOptions(catalog), catalog, devices.input ? attemptedInputId : null);
+  const captureInputs = resolveCaptureInputs(catalog);
   const wasapiInputs = resolveWasapiInputs(catalog);
-  const wasapiOutputs = ensureDeviceOption(resolveWasapiOutputs(catalog), attemptedOutputId, "output");
+  const wasapiOutputs = ensureDeviceOption(resolveWasapiOutputs(catalog), devices.output ? attemptedOutputId : null, "output");
   const selectedCaptureCandidate = captureCandidates.find((option) => option.deviceId === devices.input) ?? null;
   const selectedCaptureSource = captureSourceOptions.find((option) => option.deviceId === devices.input) ?? null;
-  const selectedInput = resolveRequestedInput(selectedCaptureSource, wasapiInputs);
+  const selectedInput = resolveRequestedInput(selectedCaptureSource, captureInputs);
   const selectedOutput = wasapiOutputs.find((option) => option.deviceId === devices.output) ?? null;
   const resolvedCaptureOptions = captureSourceOptions;
-  const resolvedOutputOptions = selectedInput?.compatibleDeviceIds?.length
+  const compatibleOutputOptions = selectedInput?.compatibleDeviceIds?.length
     ? wasapiOutputs.filter((option) => selectedInput.compatibleDeviceIds?.includes(option.deviceId))
     : wasapiOutputs;
+  const resolvedOutputOptions = compatibleOutputOptions;
   const hasVirtualCable = wasapiInputs.some(isVirtualCableInputDevice);
   const availableInputSources = captureSourceOptions.filter((option) => option.sourceType === "input");
   const availableLoopbackSources = captureSourceOptions.filter((option) => option.sourceType === "render_loopback");
@@ -618,6 +929,7 @@ export function evaluateAudioSetupEnvironment(
     hasLoopbackSources: availableLoopbackSources.length > 0,
   });
   const routeValidation = validateAudioRoute({
+    catalog,
     selectedCaptureSource,
     selectedInput,
     selectedOutput,
@@ -627,7 +939,11 @@ export function evaluateAudioSetupEnvironment(
   const isRouteValid = routeValidation.valid;
   const routeError = routeValidation.valid ? null : routeValidation.reason;
   const runtimeState = runtimeStatus?.status === "failed" || runtimeStatus?.status === "device_unavailable" ? "error" : "ok";
-  const isEvaluationReady = backendMode !== "unknown" || (runtimeStatus?.status ?? "idle") !== "idle" || captureSourceOptions.length === 0 || wasapiOutputs.length === 0;
+  const catalogState = String(catalog.status ?? "").toLocaleLowerCase("ru-RU");
+  const isEvaluationReady = Boolean(catalogState)
+    && catalogState !== "idle"
+    && catalogState !== "loading"
+    && catalogState !== "pending";
   const statusLabel = isRouteValid ? "Готово" : "Нужна настройка";
   const isActiveRouteDifferentFromAttempted = Boolean(
     activeConfig
@@ -674,7 +990,7 @@ export function evaluateAudioSetupEnvironment(
     isActiveRouteDifferentFromAttempted,
     shouldExplainFallbackActiveRoute,
     resolvedCaptureOptions,
-    resolvedOutputOptions: resolvedOutputOptions.length > 0 ? resolvedOutputOptions : wasapiOutputs,
+    resolvedOutputOptions,
     hasVirtualCable,
     hasCompatibleInputSource,
     hasSupportedSystemAudioSource,

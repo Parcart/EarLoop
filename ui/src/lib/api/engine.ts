@@ -1,12 +1,16 @@
-import { adapterEngineApi } from "@/lib/api/engine.adapter";
+import { adapterEngineApi, loadAdapterBootstrap, requestAdapterCommand } from "@/lib/api/engine.adapter";
 import { mockEngineApi } from "@/lib/api/engine.mock";
 
 export type {
   AudioDevicesCatalog,
   CreateSessionInput,
+  ContinueSessionInput,
+  CompletionReason,
   DeleteProfileInput,
+  DefaultRenderEndpoint,
   EngineApi,
   EngineBridgeTransport,
+  EngineBootstrapData,
   EngineConfig,
   EngineDomainState,
   EngineProviderName,
@@ -18,7 +22,11 @@ export type {
   EngineTransportResponseMap,
   GenerateNextPairInput,
   MainRuntimeState,
+  MapProfileParamsInput,
+  MapperCurveResult,
   PreviewSessionTargetInput,
+  PrepareSessionPreviewsInput,
+  PrepareSessionPreviewsResult,
   SaveProfileInput,
   SaveProfileFromSessionInput,
   SaveProfileResult,
@@ -30,7 +38,7 @@ export type {
   UpdateProfileInput,
 } from "@/lib/api/engine.types";
 
-import type { EngineApi, EngineProviderName } from "@/lib/api/engine.types";
+import type { EngineApi, EngineBootstrapData, EngineProviderName, EngineTransportCommand, EngineTransportRequest, EngineTransportResponse } from "@/lib/api/engine.types";
 
 type EngineProviderResolution = {
   provider: EngineProviderName;
@@ -39,7 +47,11 @@ type EngineProviderResolution = {
 
 function resolveEngineProvider(): EngineProviderResolution {
   const viteEnv = (import.meta as ImportMeta & { env?: Record<string, string | undefined> }).env;
-  const hasDesktopController = Boolean(window.earloopDesktop?.isDesktop && window.earloopDesktop.controller?.isAvailable);
+  const hasDesktopController = Boolean(
+    window.earloopDesktop?.isDesktop
+    && window.earloopDesktop.controller?.isAvailable
+    && !window.earloopDesktop.flags?.startupVisualDebug,
+  );
   if (viteEnv?.VITE_ENGINE_PROVIDER === "adapter") {
     if (hasDesktopController) {
       return { provider: "adapter", reason: "VITE_ENGINE_PROVIDER=adapter and desktop controller is available" };
@@ -66,6 +78,7 @@ const providers: Record<EngineProviderName, EngineApi> = {
 const engineProviderResolution = resolveEngineProvider();
 export const engineProviderName = engineProviderResolution.provider;
 export const engineApi = providers[engineProviderName];
+let bootstrapPromise: Promise<EngineBootstrapData> | null = null;
 
 if (typeof window !== "undefined") {
   const payload = {
@@ -84,14 +97,18 @@ if (typeof window !== "undefined") {
 
 export const {
   createSession,
+  continueSession,
   deleteProfile,
   generateNextPair,
   getDomainState,
   getEngineConfig,
   getMainState,
   getEngineStatus,
+  getDefaultRenderEndpoint,
   listAudioDevices,
   listProfiles,
+  prepareHistoricalResult,
+  prepareSessionPreviews,
   previewSessionTarget,
   saveProfile,
   saveProfileFromSession,
@@ -100,4 +117,41 @@ export const {
   startSession,
   updateEngineConfig,
   updateProfile,
+  mapProfileParams,
 } = engineApi;
+
+export function requestEngineCommand<TCommand extends EngineTransportCommand>(
+  command: TCommand,
+  payload: EngineTransportRequest<TCommand>["payload"],
+): Promise<NonNullable<EngineTransportResponse<TCommand>["data"]>> {
+  if (engineProviderName === "adapter") {
+    return requestAdapterCommand(command, payload);
+  }
+  return Promise.resolve(mockEngineApi[command](payload as never) as NonNullable<EngineTransportResponse<TCommand>["data"]>);
+}
+
+export function loadEngineBootstrap(): Promise<EngineBootstrapData> {
+  if (!bootstrapPromise) {
+    bootstrapPromise = engineProviderName === "adapter"
+      ? loadAdapterBootstrap()
+      : Promise.resolve().then(() => {
+        const engineStatus = mockEngineApi.getEngineStatus();
+        const mainState = mockEngineApi.getMainState();
+        const audioDevicesCatalog = mockEngineApi.listAudioDevices();
+        const engineConfig = mockEngineApi.getEngineConfig();
+        const profiles = mockEngineApi.listProfiles();
+        const sessionSnapshot = mockEngineApi.createSession({
+          profiles,
+          pipelineConfig: engineStatus.defaultPipelineConfig,
+          sessionBaseProfileId: engineStatus.sessionDefaultProfileId,
+        });
+        return { engineStatus, mainState, audioDevicesCatalog, engineConfig, profiles, sessionSnapshot };
+      });
+  }
+  return bootstrapPromise;
+}
+
+export function retryEngineBootstrap(): Promise<EngineBootstrapData> {
+  bootstrapPromise = null;
+  return loadEngineBootstrap();
+}

@@ -1,9 +1,37 @@
 @import "tailwindcss";
 @import "tw-animate-css";
+
 @import "shadcn/tailwind.css";
 @import "@fontsource-variable/geist";
 
 @custom-variant dark (&:is(.dark *));
+
+button,
+[role="button"],
+[role="tab"],
+[role="option"],
+[role="switch"],
+[role="slider"] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+button img,
+[role="button"] img,
+[role="tab"] img,
+[role="option"] img {
+  -webkit-user-drag: none;
+}
+
+input,
+textarea,
+[contenteditable="true"],
+pre,
+code,
+.select-text {
+  -webkit-user-select: text;
+  user-select: text;
+}
 
 :root {
   --text: #6b6375;
@@ -130,6 +158,12 @@
 
 body {
   margin: 0;
+}
+
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .startup-audio-setup-overlay {
+    background: rgba(2, 3, 7, 0.88);
+  }
 }
 
 h1,
@@ -260,3 +294,125 @@ code {
     @apply bg-background text-foreground;}
   html {
     @apply font-sans;}}
+
+.earloop-scene {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: radial-gradient(circle at 54% 38%, rgba(40, 82, 160, 0.1), transparent 29%), linear-gradient(180deg, #020307 0%, #04050b 58%, #020307 100%);
+  transform: scale(1.008);
+}
+
+.earloop-scene canvas,
+.earloop-scene__vignette,
+.earloop-scene__grain {
+  position: absolute;
+  inset: 0;
+  height: 100%;
+  width: 100%;
+}
+
+.earloop-scene__lava { z-index: 1; }
+.earloop-scene__wave { z-index: 2; }
+
+.earloop-scene__vignette {
+  z-index: 3;
+  background: radial-gradient(circle at 52% 43%, transparent 21%, rgba(0, 0, 0, 0.58) 68%, rgba(0, 0, 0, 0.93) 100%), linear-gradient(90deg, rgba(0, 0, 0, 0.76) 0%, transparent 23%, transparent 74%, rgba(0, 0, 0, 0.35) 100%);
+}
+
+.earloop-scene__grain {
+  z-index: 4;
+  opacity: 0.028;
+  background-image: radial-gradient(rgba(255, 255, 255, 0.8) 0.58px, transparent 0.7px), radial-gradient(rgba(255, 255, 255, 0.35) 0.48px, transparent 0.65px);
+  background-position: 0 0, 4px 5px;
+  background-size: 11px 11px, 15px 15px;
+  mix-blend-mode: soft-light;
+}
+
+.earloop-power-button {
+  position: relative;
+  display: grid;
+  width: 118px;
+  height: 118px;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 999px;
+  background: rgba(8, 11, 18, 0.34);
+  color: rgba(255, 255, 255, 0.92);
+  box-shadow: inset 0 0 34px rgba(255, 255, 255, 0.03), 0 22px 70px rgba(0, 0, 0, 0.3);
+  backdrop-filter: blur(18px) saturate(125%);
+  transition: border-color 0.35s ease, background 0.35s ease, box-shadow 0.5s ease, transform 0.18s ease;
+}
+
+.earloop-power-button::before,
+.earloop-power-button::after {
+  position: absolute;
+  content: "";
+  border-radius: inherit;
+  pointer-events: none;
+}
+
+.earloop-power-button::before {
+  inset: -10px;
+  border: 1px solid rgba(255, 255, 255, 0.045);
+}
+
+.earloop-power-button::after {
+  inset: -24px;
+  z-index: -1;
+  background: radial-gradient(circle, rgba(118, 222, 255, 0.12), rgba(184, 116, 255, 0.045) 42%, transparent 68%);
+  opacity: 0.25;
+  transition: opacity 0.5s ease;
+}
+
+.earloop-power-button img {
+  position: relative;
+  z-index: 1;
+  opacity: 0.96;
+  filter: drop-shadow(0 0 7px rgba(120, 185, 255, 0.24)) drop-shadow(0 0 16px rgba(184, 116, 255, 0.12));
+  transition: opacity 0.35s ease, filter 0.45s ease;
+}
+
+.earloop-power-button.is-enabled {
+  border-color: rgba(191, 225, 255, 0.25);
+  background: radial-gradient(circle at 35% 28%, rgba(255, 255, 255, 0.13), transparent 24%), linear-gradient(145deg, rgba(118, 222, 255, 0.12), rgba(184, 116, 255, 0.12)), rgba(8, 11, 18, 0.4);
+  animation: earloop-power-breathe 2.8s ease-in-out infinite;
+}
+
+.earloop-power-button.is-enabled::after { opacity: 1; }
+
+.earloop-power-button.is-enabled img {
+  opacity: 1;
+  filter: drop-shadow(0 0 7px rgba(255, 255, 255, 0.24)) drop-shadow(0 0 16px rgba(118, 222, 255, 0.34)) drop-shadow(0 0 25px rgba(184, 116, 255, 0.2));
+}
+
+.earloop-power-button.is-disabled {
+  border-color: rgba(132, 190, 255, 0.2);
+  background: radial-gradient(circle at 48% 42%, rgba(95, 168, 255, 0.1), transparent 43%), rgba(8, 11, 18, 0.4);
+  box-shadow: inset 0 0 34px rgba(255, 255, 255, 0.026), 0 0 24px rgba(82, 162, 255, 0.12), 0 22px 70px rgba(0, 0, 0, 0.3);
+}
+
+.earloop-power-button:hover { transform: translateY(-2px); border-color: rgba(255, 255, 255, 0.2); }
+.earloop-power-button:active { transform: scale(0.975); }
+.earloop-power-button:focus-visible { outline: 2px solid rgba(118, 222, 255, 0.55); outline-offset: 8px; }
+
+@keyframes earloop-power-breathe {
+  0%, 100% {
+    box-shadow: inset 0 0 40px rgba(255, 255, 255, 0.045), 0 0 0 10px rgba(255, 255, 255, 0.018), 0 0 48px rgba(118, 222, 255, 0.1), 0 0 66px rgba(184, 116, 255, 0.06), 0 26px 76px rgba(0, 0, 0, 0.34);
+  }
+  50% {
+    box-shadow: inset 0 0 42px rgba(255, 255, 255, 0.055), 0 0 0 11px rgba(255, 255, 255, 0.022), 0 0 60px rgba(118, 222, 255, 0.15), 0 0 82px rgba(184, 116, 255, 0.09), 0 26px 76px rgba(0, 0, 0, 0.34);
+  }
+}
+
+@media (max-width: 520px) {
+  .earloop-power-button { width: 104px; height: 104px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .earloop-power-button,
+  .earloop-power-button.is-enabled {
+    animation: none;
+    transition-duration: 0.01ms;
+  }
+}

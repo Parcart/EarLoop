@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { ChevronDown, Copy, RefreshCw } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
@@ -9,24 +9,29 @@ import {
   buildAudioDiagnosticsText,
   evaluateAudioSetupEnvironment,
   formatAudioDeviceLabel,
+  formatAudioDeviceRecoveryError,
   isSampleRateMismatchReason,
   resolveAudioDeviceLabel,
 } from "@/lib/audio/setup";
 
 import type { AudioDevicesCatalog, EngineStatus } from "@/lib/api/engine.types";
-import type { AudioDevices } from "@/lib/types/ui";
+import type { AudioDevices, RouteApplyStatus } from "@/lib/types/ui";
 
 type AudioSetupPanelProps = {
   title: string;
   description: string;
   devices: AudioDevices;
+  appliedDevices: AudioDevices | null;
   audioDevicesCatalog: AudioDevicesCatalog;
   engineStatus?: EngineStatus;
   forceVisible?: boolean;
   continueLabel?: string;
   onDeviceChange: (field: keyof AudioDevices, value: string) => void;
+  routeApplyStatus: RouteApplyStatus;
+  routeApplyError?: string | null;
   onRecheck: () => void;
   onContinue?: () => void;
+  variant?: "default" | "startup";
 };
 
 function SetupSelectCard({
@@ -36,6 +41,7 @@ function SetupSelectCard({
   placeholder,
   options,
   onValueChange,
+  disabled = false,
 }: {
   label: string;
   helper: string;
@@ -43,6 +49,7 @@ function SetupSelectCard({
   placeholder: string;
   options: Array<{ deviceId: string; label: string }>;
   onValueChange: (value: string) => void;
+  disabled?: boolean;
 }) {
   const selectedOption = options.find((option) => option.deviceId === value);
 
@@ -51,7 +58,7 @@ function SetupSelectCard({
       <div className="text-left text-sm font-medium text-white">{label}</div>
 
       <div className="mt-3">
-        <Select value={value} onValueChange={onValueChange}>
+        <Select value={value} onValueChange={onValueChange} disabled={disabled}>
           <SelectTrigger className="w-full rounded-2xl border-white/10 bg-black/20 px-4 py-3 text-sm text-white">
             <SelectValue placeholder={placeholder}>
               <span
@@ -63,7 +70,7 @@ function SetupSelectCard({
             </SelectValue>
           </SelectTrigger>
 
-          <SelectContent className="max-h-[320px] overflow-y-auto">
+          <SelectContent className="z-[10020] max-h-[320px] overflow-y-auto">
             {options.length > 0 ? (
               options.map((option) => (
                 <SelectItem key={option.deviceId} value={option.deviceId} className="py-2">
@@ -143,13 +150,17 @@ export function AudioSetupPanel({
   title,
   description,
   devices,
+  appliedDevices,
   audioDevicesCatalog,
   engineStatus,
   forceVisible = false,
   continueLabel = "Продолжить",
   onDeviceChange,
+  routeApplyStatus,
+  routeApplyError = null,
   onRecheck,
   onContinue,
+  variant = "default",
 }: AudioSetupPanelProps) {
   const [bridgeNotice, setBridgeNotice] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<"idle" | "copied" | "failed">("idle");
@@ -170,7 +181,6 @@ export function AudioSetupPanel({
     [audioDevicesCatalog, devices, engineStatus, forceVisible],
   );
   const platformTools = window.earloopDesktop?.platformTools;
-  const didMountRef = useRef(false);
 
   const triggerRefresh = ({ preserveNotice = false }: { preserveNotice?: boolean } = {}) => {
     if (!preserveNotice) {
@@ -178,14 +188,6 @@ export function AudioSetupPanel({
     }
     onRecheck();
   };
-
-  useEffect(() => {
-    if (!didMountRef.current) {
-      didMountRef.current = true;
-      return;
-    }
-    onRecheck();
-  }, [devices.channels, devices.input, devices.output, devices.sampleRate]);
 
   const handleCopyDiagnostics = async () => {
     try {
@@ -233,7 +235,16 @@ export function AudioSetupPanel({
   };
 
   const isSampleRateMismatch = isSampleRateMismatchReason(evaluation.routeValidation.reason);
-  const routeTone = evaluation.isRouteValid ? "success" : "error";
+  const routeTone = routeApplyStatus === "applied" ? "success" : routeApplyStatus === "failed" ? "error" : "warning";
+  const appliedInputLabel = appliedDevices
+    ? resolveAudioDeviceLabel(audioDevicesCatalog, appliedDevices.input)
+    : evaluation.activeInputLabel;
+  const appliedOutputLabel = appliedDevices
+    ? resolveAudioDeviceLabel(audioDevicesCatalog, appliedDevices.output)
+    : evaluation.activeOutputLabel;
+  const selectedDeviceMissing = !audioDevicesCatalog.inputs.some((option) => option.deviceId === devices.input)
+    && !audioDevicesCatalog.outputs.some((option) => option.deviceId === devices.input)
+    || !audioDevicesCatalog.outputs.some((option) => option.deviceId === devices.output);
   const fallbackRouteNotice = evaluation.shouldExplainFallbackActiveRoute ? (
     <div className="mt-3 rounded-2xl border border-white/10 bg-black/20 p-3 text-left">
       <div className="text-[11px] uppercase tracking-[0.14em] text-white/42">Активный маршрут</div>
@@ -244,11 +255,18 @@ export function AudioSetupPanel({
       </div>
     </div>
   ) : null;
-  const routeDescription = evaluation.isRouteValid ? (
+  const routeDescription = routeApplyStatus === "applied" ? (
     <div className="text-left text-xs leading-5 text-white/46">
-      <div>Вход: {resolveAudioDeviceLabel(audioDevicesCatalog, devices.input)}</div>
-      <div>Выход: {resolveAudioDeviceLabel(audioDevicesCatalog, devices.output)}</div>
-      {evaluation.routeModeHint && <div className="mt-1 text-white/38">{evaluation.routeModeHint}</div>}
+      <div>Вход: {appliedInputLabel ?? "Неизвестно"}</div>
+      <div>Выход: {appliedOutputLabel ?? "Неизвестно"}</div>
+      <div className="mt-1 text-white/38">Способ захвата: {evaluation.activeCaptureStrategyLabel ?? "Неизвестно"}</div>
+    </div>
+  ) : routeApplyStatus === "applying" ? (
+    <div className="text-left text-xs leading-5 text-white/46">Применяем выбранные endpoint ID к аудиодвижку…</div>
+  ) : routeApplyStatus === "failed" ? (
+    <div className="text-left">
+      <div className="text-xs leading-5 text-red-200/78">{formatAudioDeviceRecoveryError(routeApplyError) ?? "Аудиодвижок не подтвердил новый маршрут"}</div>
+      {fallbackRouteNotice}
     </div>
   ) : isSampleRateMismatch ? (
     <div className="text-left">
@@ -279,7 +297,10 @@ export function AudioSetupPanel({
 
   return (
     <>
-      <Card className="rounded-[28px] border border-white/10 bg-[#0b0c11] shadow-none">
+      <Card className={variant === "startup"
+        ? "rounded-[28px] border border-white/16 bg-[#090b13]/94 shadow-[0_28px_90px_rgba(0,0,0,0.55),0_0_48px_rgba(94,113,255,0.10)]"
+        : "rounded-[28px] border border-white/10 bg-[#0b0c11] shadow-none"}
+      >
         <CardHeader className="relative px-6 pb-6 pt-8 md:px-10 md:pt-10">
           <div className="absolute right-6 top-6">
             <div className={`inline-flex rounded-full border px-3 py-1 text-[11px] font-medium ${evaluation.statusToneClassName}`}>
@@ -302,14 +323,15 @@ export function AudioSetupPanel({
                 deviceId: source.deviceId,
                 label: source.displayLabel,
               }))}
+              disabled={routeApplyStatus === "applying"}
               onValueChange={(value) => onDeviceChange("input", value)}
             />
 
             <SetupStatusCard
               title={evaluation.sourceAssistTitle}
-              buttonLabel="Установить VB-Cable"
+              buttonLabel={evaluation.hasVirtualCable ? "Переустановить VB-Cable" : "Установить VB-Cable"}
               onButtonClick={() => void handleStartVirtualCableInstall()}
-              isButtonDisabled={!evaluation.shouldOfferVBCableInstall}
+              isButtonDisabled={!platformTools}
               statusText={evaluation.sourceAssistStatusText}
               tone={evaluation.sourceAssistTone}
               minBodyHeightClassName="min-h-[56]"
@@ -328,6 +350,7 @@ export function AudioSetupPanel({
                 deviceId: device.deviceId,
                 label: formatAudioDeviceLabel(device),
               }))}
+              disabled={routeApplyStatus === "applying"}
               onValueChange={(value) => onDeviceChange("output", value)}
             />
 
@@ -335,12 +358,24 @@ export function AudioSetupPanel({
               title="Проверка маршрута"
               buttonLabel="Открыть настройки звука"
               onButtonClick={() => void handleOpenSoundSettings()}
-              statusText={evaluation.isRouteValid ? "Маршрут проверен и запущен" : "Маршрут не готов"}
+              statusText={routeApplyStatus === "applying"
+                ? "Применяем маршрут..."
+                : routeApplyStatus === "applied"
+                  ? "Маршрут проверен и запущен"
+                  : routeApplyStatus === "failed"
+                    ? "Не удалось применить маршрут"
+                    : "Маршрут не применён"}
               tone={routeTone}
               minBodyHeightClassName="min-h-[72px]"
               description={routeDescription}
             />
           </div>
+
+          {selectedDeviceMissing && (
+            <div className="mt-4 rounded-2xl border border-amber-400/20 bg-amber-400/10 p-3 text-sm text-amber-100">
+              {formatAudioDeviceRecoveryError(routeApplyError) ?? "Ранее выбранное устройство сейчас недоступно."}
+            </div>
+          )}
 
           <div className="mt-5 overflow-hidden rounded-[24px] border border-white/10 bg-white/[0.03]">
             <button
@@ -421,7 +456,7 @@ export function AudioSetupPanel({
             {onContinue && (
               <Button
                 className="rounded-full bg-cyan-300 px-6 py-3 text-sm font-semibold text-slate-950 shadow-[0_12px_30px_rgba(56,189,248,0.22)] transition-colors hover:bg-cyan-200 active:bg-cyan-100"
-                disabled={!evaluation.isRouteValid}
+                disabled={!evaluation.isRouteValid || routeApplyStatus !== "applied"}
                 onClick={onContinue}
               >
                 {continueLabel}
@@ -434,15 +469,15 @@ export function AudioSetupPanel({
       <Dialog open={isBitrateHelpOpen} onOpenChange={setIsBitrateHelpOpen}>
         <DialogContent showCloseButton={false} className="border-white/10 bg-[#0b0c11] text-white sm:max-w-[560px]">
           <DialogHeader>
-            <DialogTitle className="text-white">Как исправить несовпадение битрейта</DialogTitle>
+            <DialogTitle className="text-white">Единый формат аудиоустройств</DialogTitle>
             <DialogDescription className="text-white/70">
-              EarLoop не сможет корректно запустить маршрут, пока у Источника захвата и Устройства вывода разный sample rate.
+              Для стабильной работы маршрута источник захвата и устройство вывода должны использовать одинаковую частоту дискретизации.
             </DialogDescription>
           </DialogHeader>
           <div className="rounded-2xl border border-white/10 bg-white/5 p-4 text-sm leading-6 text-white/82">
             <div>1. Откройте настройки звука Windows.</div>
             <div>2. Найдите Источник захвата и Устройство вывода. Если используете VB-Cable — ищите его в списке устройств ввода.</div>
-            <div>3. Убедитесь, что у обоих устройств установлен одинаковый sample rate (частота дискретизации / битрейт).</div>
+            <div>3. Установите для обоих устройств одинаковую частоту дискретизации.</div>
             <div>4. После изменения вернитесь в EarLoop и нажмите «Проверить ещё раз».</div>
           </div>
           <DialogFooter className="border-white/10 bg-white/5/40">

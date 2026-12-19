@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import queue
 import threading
+import time
 from typing import Any, Iterator, Optional
 
 import numpy as np
@@ -40,6 +41,24 @@ class AudioEngine:
         self.capture_extra_settings = capture_extra_settings
 
         self.processor: AudioProcessor = processor or PassthroughProcessor()
+        self._processor_lock = threading.Lock()
+        self._pending_processor: Optional[AudioProcessor] = None
+        self._active_processor_signature = getattr(self.processor, "_earloop_processor_signature", None)
+        self._active_processor_reason = getattr(self.processor, "_earloop_apply_reason", "engine_init")
+        self._pending_processor_signature: str | None = None
+        self._pending_processor_reason: str | None = None
+        self._pending_processor_revision: int | None = None
+        self._pending_processor_queued_at_ns: int | None = None
+        self._processor_request_revision = 0
+        self._processor_revision = 0
+        self._processor_swap_count = 0
+        self._processor_skip_count = 0
+        self._last_processor_swap: dict[str, Any] | None = None
+        self._last_first_processed: dict[str, Any] | None = None
+        self._first_processed_pending = False
+        self._block_index = 0
+        self._processing_duration_ms = 0.0
+        self._loop_iteration_duration_ms = 0.0
 
         self._capture_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=queue_blocks)
         self._playback_queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=queue_blocks)
@@ -54,15 +73,132 @@ class AudioEngine:
 
         self.xruns = {"input": 0, "output": 0, "worker": 0}
 
-    def set_processor(self, processor: AudioProcessor) -> None:
-        with self._streams_lock:
-            self.processor = processor
+    def set_processor(
+        self,
+        processor: AudioProcessor,
+        *,
+        reason: str = "unspecified",
+        signature: str | None = None,
+    ) -> bool:
+        """Stage a processor for the next block without touching live streams."""
+        processor_signature = signature or getattr(processor, "_earloop_processor_signature", None)
+        with self._processor_lock:
+            current_signature = self._pending_processor_signature or self._active_processor_signature
+            if processor_signature is not None and processor_signature == current_signature:
+                self._processor_skip_count += 1
+                return False
+            self._processor_request_revision += 1
+            revision = self._processor_request_revision
+            queued_at_ns = time.time_ns()
+            if self._running:
+                self._pending_processor = processor
+                self._pending_processor_signature = processor_signature
+                self._pending_processor_reason = reason
+                self._pending_processor_revision = revision
+                self._pending_processor_queued_at_ns = queued_at_ns
+                return True
+            self._commit_processor_locked(processor, processor_signature, reason, revision, queued_at_ns)
+            return True
+
+    def _commit_processor_locked(
+        self,
+        processor: AudioProcessor,
+        signature: str | None,
+        reason: str,
+        revision: int,
+        queued_at_ns: int,
+    ) -> None:
+        old_identity = id(self.processor)
+        committed_at_ns = time.time_ns()
+        self.processor = processor
+        self._active_processor_signature = signature
+        self._active_processor_reason = reason
+        self._pending_processor = None
+        self._pending_processor_signature = None
+        self._pending_processor_reason = None
+        self._pending_processor_revision = None
+        self._pending_processor_queued_at_ns = None
+        self._processor_revision = revision
+        self._processor_swap_count += 1
+        self._first_processed_pending = True
+        self._last_processor_swap = {
+            "queuedAtNs": queued_at_ns,
+            "committedAtNs": committed_at_ns,
+            "swapLatencyMs": (committed_at_ns - queued_at_ns) / 1_000_000.0,
+            "reason": reason,
+            "target": getattr(processor, "_earloop_target", None),
+            "revision": revision,
+            "oldProcessorIdentity": old_identity,
+            "newProcessorIdentity": id(processor),
+            "signature": signature,
+        }
+
+    def _processor_for_next_block(self) -> AudioProcessor:
+        with self._processor_lock:
+            if self._pending_processor is not None:
+                self._commit_processor_locked(
+                    self._pending_processor,
+                    self._pending_processor_signature,
+                    self._pending_processor_reason or "unspecified",
+                    self._pending_processor_revision or (self._processor_revision + 1),
+                    self._pending_processor_queued_at_ns or time.time_ns(),
+                )
+            return self.processor
+
+    def _record_first_processed_block(
+        self,
+        processor: AudioProcessor,
+        input_block: np.ndarray,
+        output_block: np.ndarray,
+        processing_duration_ms: float,
+    ) -> None:
+        if not self._first_processed_pending:
+            return
+        input_rms = float(np.sqrt(np.mean(np.square(np.asarray(input_block, dtype=np.float64)))))
+        output_rms = float(np.sqrt(np.mean(np.square(np.asarray(output_block, dtype=np.float64)))))
+        processed_at_ns = time.time_ns()
+        with self._processor_lock:
+            if not self._first_processed_pending or processor is not self.processor:
+                return
+            committed_at_ns = int((self._last_processor_swap or {}).get("committedAtNs", processed_at_ns))
+            self._last_first_processed = {
+                "processedAtNs": processed_at_ns,
+                "timeFromCommitMs": (processed_at_ns - committed_at_ns) / 1_000_000.0,
+                "revision": self._processor_revision,
+                "processorIdentity": id(processor),
+                "signature": self._active_processor_signature,
+                "reason": self._active_processor_reason,
+                "target": getattr(processor, "_earloop_target", None),
+                "blockIndex": self._block_index,
+                "processingDurationMs": processing_duration_ms,
+                "inputRms": input_rms,
+                "outputRms": output_rms,
+            }
+            self._first_processed_pending = False
 
     def get_debug_snapshot(self) -> dict[str, Any]:
         with self._streams_lock:
             input_stream = self._input_stream
             output_stream = self._output_stream
-            processor = self.processor
+            with self._processor_lock:
+                processor = self.processor
+                processor_diagnostics = {
+                    "processorIdentity": id(processor),
+                    "processorSignature": self._active_processor_signature,
+                    "processorCoefficientsHash": getattr(processor, "_earloop_coefficients_hash", None),
+                    "processorApplyReason": self._active_processor_reason,
+                    "processorRevision": self._processor_revision,
+                    "processorSwapCount": self._processor_swap_count,
+                    "processorSkipCount": self._processor_skip_count,
+                    "pendingProcessorIdentity": id(self._pending_processor) if self._pending_processor is not None else None,
+                    "pendingProcessorSignature": self._pending_processor_signature,
+                    "pendingProcessorCoefficientsHash": getattr(self._pending_processor, "_earloop_coefficients_hash", None),
+                    "pendingProcessorReason": self._pending_processor_reason,
+                    "pendingProcessorRevision": self._pending_processor_revision,
+                    "pendingProcessorQueuedAtNs": self._pending_processor_queued_at_ns,
+                    "lastProcessorSwap": dict(self._last_processor_swap) if self._last_processor_swap is not None else None,
+                    "lastFirstProcessed": dict(self._last_first_processed) if self._last_first_processed is not None else None,
+                }
             return {
                 "running": self._running,
                 "captureDevice": self.capture_device,
@@ -70,9 +206,18 @@ class AudioEngine:
                 "samplerate": self.samplerate,
                 "channels": self.channels,
                 "blocksize": self.blocksize,
+                "blockIndex": self._block_index,
+                "blockDurationMs": self.blocksize * 1000.0 / self.samplerate,
+                "processingDurationMs": self._processing_duration_ms,
+                "loopIterationDurationMs": self._loop_iteration_duration_ms,
+                "captureBacklogFrames": self._capture_queue.qsize() * self.blocksize,
+                "captureBacklogMs": self._capture_queue.qsize() * self.blocksize * 1000.0 / self.samplerate,
+                "playbackBacklogFrames": self._playback_queue.qsize() * self.blocksize,
+                "playbackBacklogMs": self._playback_queue.qsize() * self.blocksize * 1000.0 / self.samplerate,
                 "dtype": self.dtype,
                 "latency": self.latency,
                 "processorClass": processor.__class__.__name__ if processor is not None else None,
+                **processor_diagnostics,
                 "inputStreamActive": bool(getattr(input_stream, "active", False)) if input_stream is not None else False,
                 "outputStreamActive": bool(getattr(output_stream, "active", False)) if output_stream is not None else False,
                 "inputQueueSize": self._capture_queue.qsize(),
@@ -203,10 +348,27 @@ class AudioEngine:
                 continue
 
             try:
-                processed = self.processor.process(chunk)
+                loop_started_ns = time.perf_counter_ns()
+                self._block_index += 1
+                processor = self._processor_for_next_block()
+                processing_started_ns = time.perf_counter_ns()
+                processed = processor.process(chunk)
+                processing_duration_ms = (time.perf_counter_ns() - processing_started_ns) / 1_000_000.0
+                self._processing_duration_ms = (
+                    processing_duration_ms
+                    if self._processing_duration_ms <= 0.0
+                    else 0.9 * self._processing_duration_ms + 0.1 * processing_duration_ms
+                )
                 processed = np.asarray(processed, dtype=np.float32)
+                self._record_first_processed_block(processor, chunk, processed, processing_duration_ms)
                 self._put_drop_oldest(self._playback_queue, processed, xrun_key="worker")
                 self._put_drop_oldest(self._monitor_queue, processed, xrun_key=None)
+                loop_duration_ms = (time.perf_counter_ns() - loop_started_ns) / 1_000_000.0
+                self._loop_iteration_duration_ms = (
+                    loop_duration_ms
+                    if self._loop_iteration_duration_ms <= 0.0
+                    else 0.9 * self._loop_iteration_duration_ms + 0.1 * loop_duration_ms
+                )
             except Exception:
                 self.xruns["worker"] += 1
 
